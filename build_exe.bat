@@ -2,7 +2,8 @@
 setlocal
 cd /d "%~dp0"
 REM Builds ONE file (dist\V.Lan.42.exe) that your friends can run - no Python needed.
-REM Keep these next to this script:  vplan42.py  and  V.Lan.42.ico  and, if you have it, wintun.dll
+REM Keep these next to this script: vplan42.py vlan42_server.py vlan42_host.py
+REM and, if you have it, wintun.dll. There is no VPS: a player hosts the network.
 REM
 REM MODE: --onefile = a single exe (easy to send).
 REM       --onedir  = a folder (starts faster, fewer antivirus false alarms).
@@ -45,21 +46,17 @@ if exist wintun.dll (
     echo WARNING: wintun.dll not found - run the app once first so it can find or download it!
 )
 
-if exist vlan42_servers.txt (
-    set DATA=%DATA% --add-data "vlan42_servers.txt;."
-    echo vlan42_servers.txt found - the VPS address is built into the exe.
-) else (
-    echo NOTE: no vlan42_servers.txt here. That is fine - the exe falls back to v42.ir,
-    echo       which is the address the team points at the VPS. Players never type any
-    echo       address themselves. Ship a vlan42_servers.txt ^(one domain or IP per line^)
-    echo       next to V.Lan.42.exe only when the VPS has another address.
-)
-
-pyinstaller --noconfirm --clean %MODE% --windowed --uac-admin --noupx --collect-all customtkinter %ICON% %DATA% %EXTRA% --name V.Lan.42 vplan42.py
+REM No vlan42_servers.txt goes into the exe: the address of the PC that hosts is typed
+REM on the login card, so the exe holds no address of anybody's server.
+REM No --uac-admin either: a copy on a second drive or a network folder then opens
+REM normally. Only the firewall rule for hosting needs Administrator, and host mode says
+REM so in its log.
+pyinstaller --noconfirm --clean %MODE% --windowed --noupx --collect-all customtkinter %ICON% %DATA% %EXTRA% --name V.Lan.42 vplan42.py
 echo.
 if "%MODE%"=="--onefile" (
     echo Done: dist\V.Lan.42.exe  ^(send only this file to your friends^)
 ) else (
     echo Done: dist\V.Lan.42\  ^(zip this folder and send it^)
 )
+echo The dist folder holds only the app - send that one file.
 pause

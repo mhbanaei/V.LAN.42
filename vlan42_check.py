@@ -132,7 +132,7 @@ def main():
                 print(f"  -> The server is up but the relay port is blocked. Open UDP {port}")
                 print(f"     inbound on the VPS (Windows firewall / hosting panel), then try again.")
             if not tcp_ok:
-                print(f"  -> Start the server on the VPS (start_server.bat) and keep its window open,")
+                print(f"  -> Start the server on this PC (python vlan42_server.py, or the app's Host button), ")
                 print(f"     and make sure TCP {port} and UDP {port} are open inbound.")
         else:
             print(f"  -> Both channels answer: joining a room should work from this machine.")

@@ -28,6 +28,7 @@ CFG_FILE = os.path.join(APP_DIR, "vlan42_server.json")
 DATA_DIR = os.path.join(APP_DIR, "vlan42_data")
 DB_FILE = os.path.join(DATA_DIR, "db.sqlite")
 
+SERVER_VERSION = "3.0.0"
 MAX_ROOMS_PER_USER = 3
 MAX_ACCOUNTS_PER_MACHINE = 3   # one box hosts three players, no more
 DEFAULT_LIMIT = 16
@@ -60,8 +61,9 @@ INVITE_AAD = b"vlan42-invite"     # a sealed code is valid as an invite and as n
 PUBLIC_HOST = "v42.ir"          # the address players dial; point its A record at this VPS
 
 def log(msg):
-    """The console is the only place a server writes: start_server.bat keeps the window open
-    (and can redirect it wherever the team likes). Nothing is left behind as a log file."""
+    """The console is the only place a server writes: in host mode it goes to the app's Logs
+    page, and a server started by hand prints to its window. Nothing is left behind as a
+    log file."""
     print(time.strftime("%Y-%m-%d %H:%M:%S ") + str(msg), flush=True)
 
 
@@ -446,6 +448,28 @@ class Server:
             other.supersede()
         log(f"password changed: {u['username']}")
         return {"t": "change_password", "ok": True, "token": token}
+
+    def do_set_password(self, name, newp):
+        """The host sets a player's password from the management console: a player who
+        forgot it gets a new one without a mail server or a support ticket. Every session
+        of that account is dropped, so the old password cannot stay alive on another PC."""
+        u = self.user_by_name((name or "").strip())
+        if not u:
+            return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+        newp = (newp or "").strip()
+        if len(newp) < 4:
+            return {"t": "admin", "ok": False, "err": "A password needs at least 4 characters"}
+        salt = secrets.token_hex(16)
+        self.db.run("UPDATE users SET salt=?, pwhash=?, token='' WHERE id=?",
+                    (salt, pw_hash(newp, salt), u["id"]))
+        with self.lock:
+            others = [x for x in list(self.conns.values())
+                      if x.user and x.user["id"] == u["id"]]
+        for other in others:
+            other.supersede()
+        log(f"password reset by the host: {u['username']}")
+        return {"t": "admin", "ok": True,
+                "out": f"The password of {u['username']} is changed; that account must sign in again."}
 
     def do_login_token(self, c, m):
         tok = m.get("token") or ""
@@ -952,6 +976,11 @@ class Server:
             if not u:
                 return {"t": "admin", "ok": False, "err": f"No user named {arg}"}
             return {"t": "admin", "ok": True, "out": self.admin_staff(arg, verb == "set admin")}
+        if verb == "set password" and arg:
+            bits = arg.split(None, 1)
+            if len(bits) != 2:
+                return {"t": "admin", "ok": False, "err": "Use: set password <user> <new password>"}
+            return self.do_set_password(bits[0], bits[1])
         if verb == "set limit" and arg:
             bits = arg.split()
             if len(bits) != 2 or not (bits[0].isdigit() and bits[1].isdigit()):
@@ -1337,6 +1366,42 @@ class Server:
             print((r.get("out") or "Done.") if r.get("ok")
                   else (r.get("err") or "The server refused that."), flush=True)
 
+    def bg_start(self, ready=None, host="0.0.0.0"):
+        """Run the whole network inside the player's own app: this is what replaces the
+        VPS. TCP and UDP listen on this PC, and every other client dials this address
+        directly. `ready` is set (or filled with an error text) once the port is bound."""
+        try:
+            if self.other_instance():
+                raise OSError(f"port {self.tcp_port} is already used by another server")
+            threading.Thread(target=self.udp_loop, daemon=True).start()
+            threading.Thread(target=self.timeout_loop, daemon=True).start()
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            # no SO_REUSEADDR here: on Windows it lets a second process steal the port
+            # instead of failing, and two networks on one box is never what the host wants
+            try:
+                srv.bind((host, self.tcp_port))
+            except OSError as ex:
+                srv.close()
+                raise OSError(f"cannot open TCP {self.tcp_port}: {ex}")
+            srv.listen(64)
+            log(f"host mode: listening on TCP {self.tcp_port} / UDP {self.udp_port}")
+        except OSError as ex:
+            log(f"host mode failed: {ex}")
+            if ready is not None:
+                ready("err", str(ex))
+            return
+        if ready is not None:
+            ready("ok", self.tcp_port)
+        while True:
+            try:
+                sock, addr = srv.accept()
+            except OSError:
+                continue
+            threading.Thread(target=Conn(self, sock, addr).run, daemon=True).start()
+
+    def start_background(self, on_ready=None, host="0.0.0.0"):
+        threading.Thread(target=self.bg_start, args=(on_ready, host), daemon=True).start()
+
     def run(self):
         if self.other_instance():
             log(f"A V.Lan.42 server is already running on port {self.tcp_port}.")
@@ -1571,9 +1636,11 @@ class Conn:
                     break
         except OSError as ex:
             # a player closing the app, or a network dropping, resets the socket - that is
-            # how a session normally ends, and a traceback over it buries the lines that matter
-            who = self.user["username"] if self.user else self.addr[0]
-            log(f"conn closed: {who} ({getattr(ex, 'strerror', None) or ex})")
+            # how a session normally ends, and a traceback over it buries the lines that matter.
+            # A session closed on purpose (a new sign-in, a password reset) is not news.
+            if self.alive:
+                who = self.user["username"] if self.user else self.addr[0]
+                log(f"conn closed: {who} ({getattr(ex, 'strerror', None) or ex})")
         except Exception:
             log(f"conn {self.addr} error:\n{traceback.format_exc()}")
         finally:
@@ -1741,6 +1808,7 @@ Type them into the window that is running the server, or next to it:
   traffic                bytes the relay moved, per player per day
   set admin <name>       let <name> see the management panel inside the app
   remove admin <name>    take that right back
+  set password <u> <pw>  give user <u> a new password (their sessions close)
   set limit <room> <n>   how many players room <room> may hold (2-64)
   set room <room> <name> call room <room> something else
   remove room <room>     delete the room - nobody inherits it
