@@ -770,7 +770,20 @@ def main():
         return out
 
     def order(app, names):
-        return [t for t in labels(app.con_body) if t in names]
+        out = []
+        for c in app.con_body.winfo_children():
+            pass
+        def collect(w):
+            r = []
+            for c in w.winfo_children():
+                if isinstance(c, (ctk.CTkLabel, ctk.CTkButton)):
+                    try:
+                        r.append(str(c.cget("text")))
+                    except Exception:
+                        pass
+                r += collect(c)
+            return r
+        return [t for t in collect(app.con_body) if t in names]
 
     def rows(app):
         return [c for c in app.con_body.winfo_children() if isinstance(c, ctk.CTkFrame)]
@@ -826,15 +839,20 @@ def main():
           str(labels(app.con_body)))
     check("and a user line names the rooms they hold", "5, 9" in labels(app.con_body),
           str(labels(app.con_body)))
-    check("every account can be moved into the team",
-          len(find(app.con_body, ctk.CTkButton, "Make team")) == 2
-          and len(find(app.con_body, ctk.CTkButton, "Remove from team")) == 1)
-    sara = next(f for f in rows(app) if "sara" in labels(f))
-    find(sara, ctk.CTkButton, "Make team")[0].invoke()
+    sara = next(f for f in rows(app) if any(str(b.cget("text")) == "sara"
+                                            for b in find(f, ctk.CTkButton)))
+    find(sara, ctk.CTkButton, "sara")[0].invoke()
+    flush(app)
+    check("and the account's own page can move it into the team",
+          len(find(app.con_body, ctk.CTkButton, "Make team")) == 1
+          and len(find(app.con_body, ctk.CTkButton, "Remove from team")) == 0)
+    find(app.con_body, ctk.CTkButton, "Make team")[0].invoke()
     flush(app)
     check("and clicking it says so to the server",
           any(t == "admin" and kw.get("cmd") == "set admin sara" for t, kw in app.link.sent),
           str(app.link.sent[-2:]))
+    find(app.con_body, ctk.CTkButton, "Back")[0].invoke()
+    flush(app)
     app.console_sort("bytes")
     check("a column header sorts the table", order(app, NAMES3) == ["milad", "sara", "negar"],
           str(order(app, NAMES3)))
