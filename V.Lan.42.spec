@@ -1,9 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('V.Lan.42.ico', '.'), ('text.mp3', '.')]
+datas = [('V.Lan.42.ico', '.'), ('text.mp3', '.'), ('vlan42_servers.txt', '.')]
 binaries = [('wintun.dll', '.')]
-hiddenimports = ['vlan42_tunnel', 'vlan42_host', 'vlan42_server']
+hiddenimports = []
 tmp_ret = collect_all('customtkinter')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
@@ -42,6 +42,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    uac_admin=False,
+    uac_admin=True,
     icon=['V.Lan.42.ico'],
 )

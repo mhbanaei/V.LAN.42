@@ -3,31 +3,16 @@
 Play together over a virtual local network.
 
 V.Lan.42 gives a small group of players one shared **virtual LAN** (`10.77.0.0/16`) even
-though everybody sits at home.
+though everybody sits at home. A game that only broadcasts on the local network finds the
+other players.
 
-**Version 3.0.0 has no central server.** One player clicks *Host a network on this PC* and
-their app becomes the network: accounts, rooms, chat and the game relay all run on that
-PC. Everybody else types that PC's address once. There is no VPS, no monthly bill and no
-service to sign up for. A game that only broadcasts on the local network finds the other
-players, and the room lives as long as the host's app stays open.
+**The game traffic never touches a server.** Every pair of players builds a direct
+WireGuard tunnel between their two PCs, so the ping is the shortest path between them.
+Your VPS holds only the database and the management: accounts, rooms, friends, and who
+may use the program.
 
 * ** coded by Hossein & Erfan **
 * https://github.com/mhbanaei
-
----
-
-## What changed in 3.0.0
-
-* **No VPS.** The old central server is now inside the app. One player hosts; the app
-  starts it, maps the router ports with UPnP and reads the public address with STUN.
-* **A host address, typed once.** The login card has a *Host address* box and a
-  *Host a network on this PC* button. The app remembers the last address.
-* **The host changes player passwords.** Console → *Users* → **Set password**, or type
-  `set password <name> <new>` in the host's console. Every session of that account closes.
-* **A room shows only itself.** Entering or leaving a room clears the previous room's
-  roster, chat, join requests, invite code and role defaults from the screen at once.
-* **`RTC/`** holds the copy that is safe to push to GitHub: source, build script, icon and
-  sound, and the README. No database, no key, no live config.
 
 ---
 
@@ -35,94 +20,27 @@ players, and the room lives as long as the host's app stays open.
 
 | | who | what |
 |---|---|---|
-| `V.Lan.42.exe` / `vplan42.py` | every player | one app. Any player can host |
-| `vlan42_server.py` | inside that same app | the network itself, started by the *Host* button |
+| `vlan42_server.py` | the management team, on the VPS | accounts and rooms only - started with `start_server.bat` |
+| `V.Lan.42.exe` / `vplan42.py` | the players | sign in with a username and a password, then talk to each other directly |
 
-**One player hosts, the others join.** The host presses *Host a network on this PC*. The
-app starts the network on TCP/UDP 4242, asks the router to forward those two ports (UPnP),
-reads the public address with a free STUN server and shows it. The host signs in on
-`127.0.0.1`; the other players type the address the host sends them, once - the app
-remembers it in `vlan42.json`.
-
-When UPnP is not offered by the router, forward TCP and UDP 4242 to the host's PC in the
-router's own page. Nothing else is needed.
-
-### Trying it on two PCs
-
-1. Copy `dist\V.Lan.42.exe` to both PCs. Press **Yes** to the Administrator question.
-2. On PC A press **Host a network on this PC**. The card then shows two addresses: the
-   public one for friends elsewhere, and *On this network* for players in the same house.
-   Click either line to copy that address, and the log says it copied. The log shows both
-   addresses too.
-3. On PC B type that address, then the same username and password as PC A, and sign in.
-   Enter a room on both; the roster must show both names.
-4. Watch the **Logs** page on PC B and open one game on each PC over the LAN.
-5. To test a new IP: restart PC A's modem and wait 45 seconds. PC A must log
-   *Your public address changed* and the card must show the new address. Send it to PC B,
-   and PC B joins again. If PC B tries the old address, it must say
-   *Cannot reach the host at ...* with a hint.
-6. If the ISP returns the same IP, no line appears and the old address still works - that
-   is correct.
-
-### A changing IP
-
-Home connections rarely keep one address. While the network runs, the host asks a STUN
-server every 45 seconds for its public IP, and its own LAN address is checked too:
-
-* **New public IP** (modem restart, ISP lease): the address on the host's card changes and
-  the log says to send it again. Nothing has to be restarted.
-* **New local IP** (DHCP): the router is asked to forward the two ports to the new address.
-* **A player's saved address stops answering**: the login card says the host may have a new
-  IP and asks for the new address. It no longer fails silently.
-* A dynamic DNS name such as `home.ddns.net:4242` works in the host box too, and then the
-  friends' address never changes.
+**Players never type a server address.** The address comes only from the team's
+`vlan42_servers.txt` (default `v42.ir`) and is bundled into the client build. The login
+and register forms ask for a username and a password and nothing else. If a player is
+handed an address, it is a bug - report it.
 
 ---
 
-## Hosting a network (a player)
+## Running the server (the team)
 
-1. Start `V.Lan.42.exe` and press **Yes** when Windows asks for Administrator. The app needs
-   it for the virtual adapter and the firewall rules. Copy the file to a local folder first
-   if it sits on a network drive, a USB stick or inside a zip.
-2. Press **Host a network on this PC** on the login card.
-3. Sign in (or register) - the address box already reads `127.0.0.1:4242`.
-4. Send the address the app prints (for example `203.0.113.7:4242`) to your friends.
+1. Put `vlan42_server.py` and `start_server.bat` in one folder on the VPS.
+2. Run **`start_server.bat` as Administrator** once, so it can add the firewall rules.
+3. Keep the window open - that window *is* the server, and it answers the team's commands.
 
-Windows asks once whether the app may use the network; allow it. If friends outside your
-home network cannot connect, forward TCP **and** UDP 4242 to the host PC in the router.
+The script installs `cryptography`, opens TCP/UDP 4242 in the Windows firewall, writes
+`vlan42_servers.txt` if it is missing, detects the public IP of the VPS and adds it to
+that file as a fallback, then starts the server.
 
-### playit.gg: no port to open
-
-The login card has **Tunnel with playit.gg (no port to open)**. It uses playit.gg, a free
-relay, so the host opens nothing in the router and no server of ours carries the traffic.
-
-1. Make a playit.gg account and copy the agent secret key from
-   `playit.gg/account/agents`.
-2. Press the tunnel button, paste the key and press **Start tunnel**. The app starts the
-   network on this PC, makes one TCP+UDP tunnel to port 4242, downloads playit's daemon
-   (`playitd`) and runs it as `playitd --secret <key>`, which is the flag the real binary
-   reads.
-3. The address playit gives the tunnel fills the host box. Send it to your friends.
-
-**playit's free plan cannot carry this.** Since 2026 it allows UDP tunnels and a few game
-presets; plain TCP and TCP+UDP need Premium (about $3 a month). The game needs TCP for
-sign-in, rooms and chat, so a free key is refused with a clear sentence in the window.
-Without Premium, the window itself offers **Host directly instead (no playit.gg)**: one
-click starts the network on this PC, opens the port with UPnP and shows the address.
-
-The agent is checked against the SHA-256 that GitHub publishes for it, and a file that
-does not match is deleted, never run. Everything the agent prints appears in the window's report box, so a failure shows its own
-reason. If Windows cannot place the agent in the job object, the box says so too.
-
-The key is saved in `vlan42.json`. The tunnel and the
-network stay up while the app runs; **Stop tunnel** closes it, and closing the app closes
-the agent too. The agent runs in a Windows job object, so even a crash or End Task kills it
-and every child it started: no playit process is left with an address and no game behind it. The same tunnel is reused next time, so the address stays the
-same. playit.gg relays the traffic, so the host's home IP stays private.
-
-`vlan42_server.py` still runs on its own if you want a fixed address somewhere:
-`python vlan42_server.py` answers on 0.0.0.0:4242 exactly as before, and clients reach it
-when that address is typed in the same box.
+To use another address: `start_server.bat your-domain-or-ip`.
 
 ### Ports
 
@@ -132,39 +50,37 @@ the hosting company:
 | port | protocol | used for |
 |---|---|---|
 | 4242 | TCP | login, rooms, friends, chat (encrypted control channel) |
-| 4242 | UDP | the game traffic relay |
+| 4242 | UDP | one small answer: "this is the address your router shows me" |
 
 UDP is the one people forget. Without it players can log in and see the rooms, but
-entering a room fails.
+entering a room fails, because two players behind their routers cannot find each other.
 
-### Files the host creates
-
-They appear next to the app, on the PC that hosts, and nowhere else:
+### Files the server creates
 
 | file | what it is |
 |---|---|
 | `vlan42_server.json` | ports, `udp_timeout`, the `invite_key` that mints invite codes and the `staff` list |
 | `vlan42_data/db.sqlite` | accounts, rooms, friends, messages, per-day traffic |
-| `vlan42_staff.key` | 32 random bytes written the first time the app hosts - the management door |
+| `vlan42_servers.txt` | the addresses clients try, in order - the team's file, not the players' |
+| `vlan42_staff.key` | 32 random bytes written the first time the server runs - the management door |
 
-`vlan42_server.json`, `vlan42_staff.key` and `vlan42_data/` hold live data and the invite
-key. **Do not commit them, and do not send them to a player** - `RTC/` holds the files
-that are safe to push.
+`vlan42_server.json`, `vlan42_staff.key` and `vlan42_data/` hold live data, the invite key
+and the way into the management console. **Do not commit them, and do not copy the key file
+to a player's machine** - it is what makes the team the team.
 
 ### The management console
 
-**Type them into the console inside the app**: Settings → *Open the console*. On a PC that
-hosts, the host's account sees that panel at once. `python vlan42_server.py <words>` beside
-a server started by hand works too.
+**Type them into the window that is running the server** - the one `start_server.bat`
+opened. `python vlan42_server.py <words>` next to it works too, from any other window on
+that machine.
 
 ```
 status                  what is running right now
 users                   every account: made, last seen, its PC, its rooms, its data
 rooms                   every room: owner, members, who is in it now
-traffic                 bytes the relay moved, per player per day
+traffic                 data moved by players (old records only - the game no longer passes here)
 set admin <name>        let that account open the panel inside the app
 remove admin <name>     take that right back
-set password <name> <pw>  give a player a new password; their sessions close
 set limit <room> <n>    how many players a room may hold (2-64)
 set room <room> <name>  give a room another name
 remove room <room>      delete a room - nobody inherits it
@@ -360,39 +276,35 @@ build_exe.bat
 
 Installs `pyinstaller customtkinter cryptography pillow`, bundles `V.Lan.42.ico`,
 `text.mp3` and `wintun.dll` (each one only if it is next to the script) and produces a
-single **`dist\V.Lan.42.exe`**. `dist` holds nothing else: send that one file.
-
-The exe carries no address list and asks for Administrator itself, so it opens from any
-folder. Settings go to `%LOCALAPPDATA%\V.Lan.42\vlan42.json`, never beside the exe.
+single **`dist\V.Lan.42.exe`**. Ship that
+file next to your `vlan42_servers.txt` if you change the addresses.
 
 ## Before you push
 
-Push the **`RTC/`** folder. It holds only what is safe to publish: the source, the build
-script, the spec, the icon, the sound and this README. It has no database, no
-`vlan42_server.json`, no `vlan42_staff.key` and no address list.
+`.gitignore` keeps the live state out of the repository: the database, the configs
+(`vlan42_server.json` holds the invite key, `vlan42_staff.key` the management door) and
+anything ending in `.log`. Look at
+`vlan42_servers.txt` before you commit it - it lists your real VPS addresses, and a public
+repository publishes them to the world. `v42.ir` alone is usually enough.
 
-`.gitignore` keeps the live state out of the whole repository as well: `vlan42_data/`,
-`vlan42_server.json`, `vlan42_staff.key`, `vlan42.json` and anything ending in `.log`.
-Look at `vlan42_servers.txt` before you commit it if you still use a fixed server - it
-lists real addresses, and a public repository publishes them to the world.
+`RTC/` is the copy that is safe to put on GitHub: the source (`vplan42.py`,
+`vlan42_server.py`, `vlan42_wg.py`), `start_server.bat`, the build files, the icon, the
+sound, the tests and this README. It holds no database, no key and no live config. When
+the code changes, copy the same files into `RTC/` again - the two copies must stay
+identical.
 
 ## Tests
 
-Everything runs headless against the real server, the real host mode or the real window -
-no mocks for the protocol. The host mode test starts the embedded server on port 45242,
-registers two accounts, joins a room, changes a password from the console and checks that
-the old password is refused:
+Everything runs headless against the real server or the real window - no mocks for the
+protocol:
 
 ```
 python _test/test_rolling.py      # invite sealing, dice, join cooloff
 python _test/test_client.py       # protocol, throw-away server on 45242: rooms, invites, the
                                   # machine cap, changing a password, the management console
-python _test/test_host_mode.py    # host mode with no VPS: embedded server, join, host
-                                  # password reset, rooms stay apart
-python _test/test_tunnel.py       # playit.gg tunnel against a stand-in API: make, reuse,
-                                  # address choice, a refused key (no account needed)
-python _test/test_enter_room.py   # joining, approval, roster
-python _test/test_timeouts.py     # UDP silence and the reason a peer dropped
+python _test/test_enter_room.py   # joining, approval, roster, and one packet end to end
+python _test/test_wg.py           # the WireGuard tunnel itself: handshake, packet, replay, latency
+python _test/test_timeouts.py     # a silent peer is reported by the tunnel, not by the server
 python _test/test_rooms_ui.py     # the landing room list
 python _test/test_friends_pm.py   # requests, private messages, instant updates
 python _test/test_ui_tabs.py      # the real window: tabs, cards, invites, panels, the tables
@@ -410,6 +322,10 @@ Run them one at a time - they share the config file and the test ports.
 ## Security notes
 
 * The control channel is X25519 → HKDF-SHA256 → AES-256-GCM. There is no TLS anywhere.
+* The tunnel between two players is the WireGuard protocol (`vlan42_wg.py`): X25519
+  handshake, ChaCha20-Poly1305, BLAKE2s, and the room key is the pre-shared key. A
+  handshake therefore completes only between two members of the same room, and the server
+  never receives a game packet.
 * Room passwords and account passwords are never stored in the clear.
 * `vlan42_server.json` holds the invite key - treat it like a secret.
 * **The VPS address never reaches a player.** `mask_net()` scrubs every host, IP and port

@@ -4,12 +4,15 @@ V.Lan.42 - central server (run this on your VPS)
 
 Architecture:
   * Control channel : TCP, JSON messages, X25519 handshake + AES-GCM session encryption
-  * Data channel    : UDP relay - clients send encrypted virtual-LAN packets to the server,
-                      the server forwards them to the other members of the room
+                      (login/register, rooms, friends, kick/ban, roles, chat)
   * Persistence     : SQLite (users, rooms, memberships, bans, friends)
+  * Address help    : one small UDP answer per player, so two players behind their
+                      routers can find each other. NO game data goes through here:
+                      the game packets travel directly between the two PCs, encrypted
+                      with WireGuard, which is where the lowest ping comes from.
 
-Everything (signaling + game traffic) goes through this server, so every player gets
-the low, stable ping of your VPS instead of relying on public MQTT brokers and NAT tricks.
+So this server is only the door and the address book: accounts, rooms, and who may
+use the program. It never carries the game itself.
 
 Run:   python vlan42_server.py            (config in vlan42_server.json, DB in vlan42_data/)
 coded by Hossein & Erfan  -  https://github.com/mhbanaei
@@ -28,7 +31,6 @@ CFG_FILE = os.path.join(APP_DIR, "vlan42_server.json")
 DATA_DIR = os.path.join(APP_DIR, "vlan42_data")
 DB_FILE = os.path.join(DATA_DIR, "db.sqlite")
 
-SERVER_VERSION = "3.0.0"
 MAX_ROOMS_PER_USER = 3
 MAX_ACCOUNTS_PER_MACHINE = 3   # one box hosts three players, no more
 DEFAULT_LIMIT = 16
@@ -61,9 +63,8 @@ INVITE_AAD = b"vlan42-invite"     # a sealed code is valid as an invite and as n
 PUBLIC_HOST = "v42.ir"          # the address players dial; point its A record at this VPS
 
 def log(msg):
-    """The console is the only place a server writes: in host mode it goes to the app's Logs
-    page, and a server started by hand prints to its window. Nothing is left behind as a
-    log file."""
+    """The console is the only place a server writes: start_server.bat keeps the window open
+    (and can redirect it wherever the team likes). Nothing is left behind as a log file."""
     print(time.strftime("%Y-%m-%d %H:%M:%S ") + str(msg), flush=True)
 
 
@@ -279,9 +280,9 @@ class Server:
         self.conns = {}            # user_id -> Conn (latest login wins)
         self.udp_users = {}        # user_id -> {"ep": (ip,port), "last": t}
         self.ep_users = {}         # (ip,port) -> user_id
+        self.nets = {}             # user_id -> {"wg": hex, "lan": ip, "port": p, "when": t}
         self.tokens = {}           # raw 16-byte token -> user_id (cache)
         self.join_fails = []       # [(user_id, when)] - the anti-guessing counter
-        self.tally = {}            # user_id -> bytes relayed since the last flush
         self.cfg = cfg               # the server's own file: the staff list lives here
         self.invkey = invite_key(cfg)
         self.udp_ready = False
@@ -449,28 +450,6 @@ class Server:
         log(f"password changed: {u['username']}")
         return {"t": "change_password", "ok": True, "token": token}
 
-    def do_set_password(self, name, newp):
-        """The host sets a player's password from the management console: a player who
-        forgot it gets a new one without a mail server or a support ticket. Every session
-        of that account is dropped, so the old password cannot stay alive on another PC."""
-        u = self.user_by_name((name or "").strip())
-        if not u:
-            return {"t": "admin", "ok": False, "err": f"No user named {name}"}
-        newp = (newp or "").strip()
-        if len(newp) < 4:
-            return {"t": "admin", "ok": False, "err": "A password needs at least 4 characters"}
-        salt = secrets.token_hex(16)
-        self.db.run("UPDATE users SET salt=?, pwhash=?, token='' WHERE id=?",
-                    (salt, pw_hash(newp, salt), u["id"]))
-        with self.lock:
-            others = [x for x in list(self.conns.values())
-                      if x.user and x.user["id"] == u["id"]]
-        for other in others:
-            other.supersede()
-        log(f"password reset by the host: {u['username']}")
-        return {"t": "admin", "ok": True,
-                "out": f"The password of {u['username']} is changed; that account must sign in again."}
-
     def do_login_token(self, c, m):
         tok = m.get("token") or ""
         u = self.db.one("SELECT * FROM users WHERE token=?", (tok,))
@@ -495,7 +474,8 @@ class Server:
                 continue
             members.append({"id": u["id"], "name": u["username"], "role": mrow["role"],
                             "perms": self.eff_perms(rid, mrow["role"], mrow["perms"]),
-                            "vip": mrow["vip"], "online": u["id"] in online})
+                            "vip": mrow["vip"], "online": u["id"] in online,
+                            "net": self.net_of(u["id"])})
         return {"id": r["id"], "code": r["code"], "name": r["name"], "pwd": r["pwd"],
                 "key": r["roomkey"], "limit": r["member_limit"], "members": members,
                 "invite": make_invite(r, self.invkey),
@@ -970,17 +950,12 @@ class Server:
             r = self.db.q("SELECT COUNT(*) AS n FROM rooms")[0]["n"]
             return {"t": "admin", "ok": True,
                     "out": f"{n} accounts, {r} rooms, {len(self.conns)} signed in now, "
-                           f"{len(self.udp_users)} moving game traffic"}
+                           f"{len(self.udp_users)} with a reachable address"}
         if verb in ("set admin", "remove admin") and arg:
             u = self.user_by_name(arg)
             if not u:
                 return {"t": "admin", "ok": False, "err": f"No user named {arg}"}
             return {"t": "admin", "ok": True, "out": self.admin_staff(arg, verb == "set admin")}
-        if verb == "set password" and arg:
-            bits = arg.split(None, 1)
-            if len(bits) != 2:
-                return {"t": "admin", "ok": False, "err": "Use: set password <user> <new password>"}
-            return self.do_set_password(bits[0], bits[1])
         if verb == "set limit" and arg:
             bits = arg.split()
             if len(bits) != 2 or not (bits[0].isdigit() and bits[1].isdigit()):
@@ -1027,6 +1002,36 @@ class Server:
                 return {"t": "admin", "ok": False, "err": f"No room with id {rid}"}
             return self.admin_enter(c, rid)
         return {"t": "admin", "ok": False, "err": "Unknown command"}
+
+    def do_net(self, c, m):
+        """A player says where it listens and which WireGuard key it holds. This is the
+        only thing the server does for the game path: telling the others where to knock."""
+        rid = int(m.get("room") or 0)
+        if not self.member_row(rid, c.user["id"]):
+            return {"t": "net", "ok": False, "err": "You are not a member of that room"}
+        wg = (m.get("wg") or "").strip().lower()
+        if len(wg) != 64:
+            return {"t": "net", "ok": False, "err": "Bad tunnel key"}
+        port = int(m.get("port") or 0)
+        if not (1024 <= port <= 65535):
+            return {"t": "net", "ok": False, "err": "Bad tunnel port"}
+        with self.lock:
+            self.nets[c.user["id"]] = {"wg": wg, "lan": (m.get("lan") or "").strip(),
+                                       "port": port, "when": time.time()}
+        self.push_state(rid)
+        return {"t": "net", "ok": True}
+
+    def net_of(self, uid):
+        """Where to reach one player: its key, its own network address and the address
+        its router shows the server. Other members of the room get exactly this."""
+        n = self.nets.get(uid)
+        if not n:
+            return None
+        out = dict(n)
+        u = self.udp_users.get(uid)
+        if u:
+            out["wan"], out["wan_port"] = u["ep"][0], u["ep"][1]
+        return out
 
     def do_room_state(self, c, m):
         """The room as it stands for the one asking - so a rule that just changed can be
@@ -1187,28 +1192,15 @@ class Server:
                                       "code": r["code"], "token": self.make_invite(r)})
         return {"t": "invite", "ok": True}
 
-    # ---------------- UDP relay
+    # ---------------- the address service (never game data)
     def udp_drop(self, uid):
         with self.lock:
             u = self.udp_users.pop(uid, None)
             if u and self.ep_users.get(u["ep"]) == uid:
                 del self.ep_users[u["ep"]]
 
-    def flush_tally(self):
-        """Write what the relay moved since the last sweep, per player per day. The panel
-        reads it back as data use; a player only ever sees their own line."""
-        with self.lock:
-            tally, self.tally = self.tally, {}
-        if not tally:
-            return
-        day = time.strftime("%Y-%m-%d")
-        for uid, n in tally.items():
-            self.db.run("INSERT INTO traffic(user_id,day,bytes) VALUES(?,?,?) "
-                        "ON CONFLICT(user_id,day) DO UPDATE SET bytes=bytes+excluded.bytes",
-                        (uid, day, int(n)))
-
     def udp_open(self):
-        """Bind the relay socket, shouting and retrying if something holds the port."""
+        """Bind the address socket, shouting and retrying if something holds the port."""
         while True:
             cand = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             cand.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
@@ -1227,7 +1219,7 @@ class Server:
     def udp_loop(self):
         s = self.udp_open()
         self.udp_ready = True
-        log(f"UDP relay listening on port {self.udp_port}")
+        log(f"UDP address service listening on port {self.udp_port}")
         while True:
             try:
                 data, addr = s.recvfrom(2048)
@@ -1239,89 +1231,31 @@ class Server:
                 log("UDP error:\n" + traceback.format_exc())
 
     def on_udp(self, s, data, addr):
-        if data.startswith(b"V42BIND") and len(data) >= 7 + 16:
-            token = data[7:23]
-            uid = self.db.one("SELECT id FROM users WHERE token=?", (token.hex(),))
-            if not uid:
-                s.sendto(b"V42BAD", addr)
-                return
-            uid = uid["id"]
-            with self.lock:
-                self.udp_drop(uid)
-                self.udp_users[uid] = {"ep": addr, "last": time.time()}
-                self.ep_users[addr] = uid
-            s.sendto(b"V42OK", addr)
+        """The only UDP answer this server gives: "from the outside you look like this".
+        A player sends V42BIND once in a while; nothing else is read, and nothing at all
+        is ever forwarded - the game packets go directly between the two PCs."""
+        if not data.startswith(b"V42BIND") or len(data) < 7 + 16:
             return
-        if data == b"V42PING":
-            # a lone player keeps the room dormant but still proves it is alive
-            with self.lock:
-                uid = self.ep_users.get(addr)
-                u = self.udp_users.get(uid) if uid is not None else None
-                if u:
-                    u["last"] = time.time()
-            s.sendto(b"V42PONG", addr)
+        token = data[7:23]
+        row = self.db.one("SELECT id FROM users WHERE token=?", (token.hex(),))
+        if not row:
+            s.sendto(b"V42BAD", addr)
             return
-        uid = self.ep_users.get(addr)
-        if uid is None or len(data) < 10 or not data.startswith(b"V42D"):
-            return
+        uid = row["id"]
         with self.lock:
-            u = self.udp_users.get(uid)
-            if not u:
-                return
-            u["last"] = time.time()
-            self.tally[uid] = self.tally.get(uid, 0) + len(data)
-            rid = struct.unpack("!I", data[4:8])[0]
-            mode = data[8]
-            c = self.conns.get(uid)
-            if not c or c.active_room != rid:
-                return
-            online = self.online_uids(rid)
-            if len(online) < 2:      # dormant: nobody to relay to
-                return
-            if mode == 1 and len(data) >= 13:   # targeted: next 4 bytes = target user id
-                target = struct.unpack("!I", data[9:13])[0]
-                tu = self.udp_users.get(target)
-                if tu and target != uid and target in online:
-                    try:
-                        s.sendto(data[13:], tu["ep"])
-                    except OSError:
-                        pass
-                return
-            payload = data[9:]
-            for mid, mu in list(self.udp_users.items()):
-                if mid == uid:
-                    continue
-                mc = self.conns.get(mid)
-                if mc and mc.active_room == rid:
-                    try:
-                        s.sendto(payload, mu["ep"])
-                    except OSError:
-                        pass
+            self.udp_drop(uid)
+            self.udp_users[uid] = {"ep": addr, "last": time.time()}
+            self.ep_users[addr] = uid
+        s.sendto(b"V42OK", addr)
 
     def timeout_loop(self):
         while True:
             time.sleep(min(5.0, self.udp_timeout / 2.0))
             now = time.time()
-            self.flush_tally()
-            expired = []
             with self.lock:
                 for uid, u in list(self.udp_users.items()):
                     if now - u["last"] > self.udp_timeout:
-                        c = self.conns.get(uid)
-                        expired.append((uid, c.active_room if c else None))
-                        self.udp_drop(uid)
-            for uid, rid in expired:          # pushes stay out of the relay lock
-                usr = self.user_by_id(uid)
-                name = usr["username"] if usr else "?"
-                if not rid:
-                    # not standing in a room (e.g. sitting on the main page) - just forget the socket
-                    log(f"UDP binding expired for {name}")
-                    continue
-                reason = f"timeout: no data for {self.udp_timeout}s"
-                log(f"member offline: {name} ({reason})")
-                self.push_room(rid, {"t": "member_offline", "room": rid, "user": uid,
-                                     "name": name, "reason": reason}, skip=uid)
-                self.push_state(rid)
+                        self.udp_drop(uid)      # a stale address, not a player who left
 
     # ---------------- TCP accept
     def other_instance(self):
@@ -1366,46 +1300,10 @@ class Server:
             print((r.get("out") or "Done.") if r.get("ok")
                   else (r.get("err") or "The server refused that."), flush=True)
 
-    def bg_start(self, ready=None, host="0.0.0.0"):
-        """Run the whole network inside the player's own app: this is what replaces the
-        VPS. TCP and UDP listen on this PC, and every other client dials this address
-        directly. `ready` is set (or filled with an error text) once the port is bound."""
-        try:
-            if self.other_instance():
-                raise OSError(f"port {self.tcp_port} is already used by another server")
-            threading.Thread(target=self.udp_loop, daemon=True).start()
-            threading.Thread(target=self.timeout_loop, daemon=True).start()
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            # no SO_REUSEADDR here: on Windows it lets a second process steal the port
-            # instead of failing, and two networks on one box is never what the host wants
-            try:
-                srv.bind((host, self.tcp_port))
-            except OSError as ex:
-                srv.close()
-                raise OSError(f"cannot open TCP {self.tcp_port}: {ex}")
-            srv.listen(64)
-            log(f"host mode: listening on TCP {self.tcp_port} / UDP {self.udp_port}")
-        except OSError as ex:
-            log(f"host mode failed: {ex}")
-            if ready is not None:
-                ready("err", str(ex))
-            return
-        if ready is not None:
-            ready("ok", self.tcp_port)
-        while True:
-            try:
-                sock, addr = srv.accept()
-            except OSError:
-                continue
-            threading.Thread(target=Conn(self, sock, addr).run, daemon=True).start()
-
-    def start_background(self, on_ready=None, host="0.0.0.0"):
-        threading.Thread(target=self.bg_start, args=(on_ready, host), daemon=True).start()
-
     def run(self):
         if self.other_instance():
             log(f"A V.Lan.42 server is already running on port {self.tcp_port}.")
-            log("Close that window first - two servers on one VPS break the UDP relay.")
+            log("Close that window first - two servers on one VPS break the address service.")
             sys.exit(1)
         threading.Thread(target=self.udp_loop, daemon=True).start()
         threading.Thread(target=self.timeout_loop, daemon=True).start()
@@ -1601,6 +1499,7 @@ class Conn:
                     "join_resp": lambda: s.do_join_resp(self, m),
                     "remove_room": lambda: s.do_remove_room(self, m),
                     "activate": lambda: self._do_activate(m),
+                    "net": lambda: s.do_net(self, m),
                     "deactivate": lambda: self._do_deactivate(m),
                     "chat": lambda: self._do_chat(m),
                     "typing": lambda: self._do_typing(m),
@@ -1636,11 +1535,9 @@ class Conn:
                     break
         except OSError as ex:
             # a player closing the app, or a network dropping, resets the socket - that is
-            # how a session normally ends, and a traceback over it buries the lines that matter.
-            # A session closed on purpose (a new sign-in, a password reset) is not news.
-            if self.alive:
-                who = self.user["username"] if self.user else self.addr[0]
-                log(f"conn closed: {who} ({getattr(ex, 'strerror', None) or ex})")
+            # how a session normally ends, and a traceback over it buries the lines that matter
+            who = self.user["username"] if self.user else self.addr[0]
+            log(f"conn closed: {who} ({getattr(ex, 'strerror', None) or ex})")
         except Exception:
             log(f"conn {self.addr} error:\n{traceback.format_exc()}")
         finally:
@@ -1805,10 +1702,9 @@ Type them into the window that is running the server, or next to it:
   status                 what is running right now
   users                  every account: made, last seen, its PC, its rooms, its data
   rooms                  every room: owner, members, who is in it now
-  traffic                bytes the relay moved, per player per day
+  traffic                data moved by players (kept for old records)
   set admin <name>       let <name> see the management panel inside the app
   remove admin <name>    take that right back
-  set password <u> <pw>  give user <u> a new password (their sessions close)
   set limit <room> <n>   how many players room <room> may hold (2-64)
   set room <room> <name> call room <room> something else
   remove room <room>     delete the room - nobody inherits it

@@ -3,11 +3,14 @@
 V.Lan.42 - virtual LAN for games over your own VPS (Windows, run as Admin)
 
 How it works:
-  * Server        : no VPS. One player presses "Host a network on this PC" and the app
-                    starts vlan42_server.py inside itself; the others type that address.
+  * Server        : your VPS runs vlan42_server.py (start it with start_server.bat)
+                    Players never enter an address - the app defaults to v42.ir and a
+                    vlan42_servers.txt shipped with the app can override that for the team.
   * Signaling     : TCP control channel, X25519 handshake + AES-GCM session encryption
                     (login/register, rooms, friends, kick/ban, roles, chat)
-  * Data          : every game packet goes through the VPS UDP relay - one hop, low stable ping
+  * Data          : direct player-to-player WireGuard tunnel (vlan42_wg) - the shortest
+                    way between the two PCs, so the lowest possible ping. No game packet
+                    ever touches the server.
   * Virtual net   : Wintun adapter, each member gets 10.77.x.y assigned by the server
   * Firewall      : one-time rules (the program + game ports from 10.77.0.0/16 only)
 
@@ -27,7 +30,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import customtkinter as ctk
-import vlan42_tunnel
+import vlan42_wg as wg
 try:
     import winsound
 except ImportError:
@@ -38,26 +41,9 @@ except Exception:
     winmm = None
 
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
-
-
-def _state_dir():
-    """Where this user's settings live. Not next to the exe: a player who runs it from a
-    download folder, a USB stick or a zip must end up with no extra files beside it."""
-    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
-    folder = os.path.join(base, "V.Lan.42")
-    try:
-        os.makedirs(folder, exist_ok=True)
-        return folder
-    except OSError:
-        return APP_DIR
-
-
-STATE_DIR = _state_dir()
-CFG_FILE = os.path.join(STATE_DIR, "vlan42.json")
-OLD_CFG_FILE = os.path.join(APP_DIR, "vlan42.json")    # a 3.0.0 build kept it here
+CFG_FILE = os.path.join(APP_DIR, "vlan42.json")
 IFACE = "V-Lan-42"
 APP_NAME = "V LAN 42"
-APP_VERSION = "3.0.0"     # no VPS: one player hosts the network on their own PC
 LOGO_FILE = "V.Lan.42.ico"
 SND_FILE = "text.mp3"                # the sound a friend's message makes
 GITHUB_URL = "https://github.com/mhbanaei"
@@ -65,11 +51,11 @@ REYMIT_URL = "https://reymit.ir/42level"     # the team's support page: it pays 
 DEFAULT_PORT = 4242
 MAX_ROOMS = 3
 # Users only ever sign in with a username and password - the app never asks for an address.
-# The host address is typed on the login card and remembered. v42.ir stays only as a
-# fallback for a server started by hand; the app needs no central server at all.
+# v42.ir is the domain the team points at their VPS. start_server.bat keeps a
+# vlan42_servers.txt (next to V.Lan.42.exe / in the build folder) as the override for the
+# team, with one "ip", "domain" or "ip:port" per line - it is tried before the default.
 SERVER_HOSTS = ["v42.ir"]
 SERVER_HOSTS_FILE = "vlan42_servers.txt"
-TARGET = {"addr": None}             # (host, port) of the player who hosts the network
 STAFF_FILE = "vlan42_staff.key"      # only on the VPS: what makes a console the team's
 STAFF_AAD = b"vlan42-staff"
 STAFF_WINDOW = 60
@@ -97,52 +83,6 @@ def is_admin():
         return False
 
 
-def on_remote_drive(path):
-    """True when the file sits on a network folder or a mapped drive (Z: and the like).
-    An elevated copy of Windows cannot read those, so it needs a local copy first."""
-    try:
-        drive = os.path.splitdrive(os.path.abspath(path))[0]
-        if not drive:
-            return True                          # \\server\share
-        return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 4   # DRIVE_REMOTE
-    except Exception:
-        return False
-
-
-def relaunch_as_admin():
-    """Ask Windows for Administrator once, and say whether that window will open.
-
-    The exe carries no admin manifest any more: Windows then refuses to start a copy that
-    sits on a mapped drive or inside a zip ("Windows cannot access the specified device,
-    path, or file"). Instead the app starts anywhere, and this asks for the rights the
-    virtual adapter needs. On a remote drive the exe is copied to this user's local folder
-    first, because an elevated process cannot see Z:.
-    """
-    exe = sys.executable
-    args = sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv
-    if getattr(sys, "frozen", False):
-        try:
-            if on_remote_drive(exe):
-                folder = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(),
-                                      "V.Lan.42")
-                os.makedirs(folder, exist_ok=True)
-                local = os.path.join(folder, os.path.basename(exe))
-                if os.path.abspath(local) != os.path.abspath(exe):
-                    shutil.copy2(exe, local)
-                    exe = local
-        except OSError:
-            pass
-    else:
-        pyw = exe.replace("python.exe", "pythonw.exe")
-        exe = pyw if os.path.exists(pyw) else exe
-    try:
-        r = ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", exe, subprocess.list2cmdline([str(a) for a in args]), None, 1)
-    except Exception:
-        r = 0
-    return int(r) > 32
-
-
 def res_path(name):
     for base in (getattr(sys, "_MEIPASS", None), APP_DIR, os.path.dirname(os.path.abspath(__file__))):
         if base:
@@ -168,13 +108,11 @@ def play_file(path):
 
 
 def load_cfg():
-    for path in (CFG_FILE, OLD_CFG_FILE):
-        try:
-            with open(path, encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            continue
-    return {}
+    try:
+        with open(CFG_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
 
 
 def save_cfg(cfg):
@@ -411,20 +349,6 @@ def ensure_wintun(log=print):
         "  2) Copy wintun.dll from an app that has it (Tailscale, v2rayN, Hiddify, Clash...) next to the app.\n"
         "  3) Put a direct link in vlan42.json:  \"wintun_url\": \"https://.../wintun-0.14.1.zip\"\n"
         "A file selection window will open now.")
-
-
-def reach_error(host, ex):
-    """What the login card says when the host's PC does not answer."""
-    return f"Cannot reach the host at {host}: {ex}" + net_hint(ex)
-
-
-def stale_host_hint(saved):
-    """After a saved session fails: a friend's line can get a new IP, and then the saved
-    address stops answering. A local host has no such problem, so it stays silent."""
-    if not saved or saved.startswith("127."):
-        return ""
-    return ("The saved host did not answer. If the host's IP changed, ask for the new "
-            "address and sign in again.")
 
 
 def net_hint(ex):
@@ -709,34 +633,19 @@ def server_targets():
     return out
 
 
-def set_target(text):
-    """Remember the host this PC dials. Empty means 'the built-in address', which only
-    makes sense for the old central server; host mode always fills it in."""
-    addr = parse_addr(text)
-    TARGET["addr"] = addr
-    return addr
-
-
 def learn_net():
     """Every address the team runs is remembered as something a player must never be shown,
     so an error that quotes it can be scrubbed before it reaches a screen."""
-    if TARGET.get("addr"):
-        host, port = TARGET["addr"]
-        NET_HIDDEN.update({host, f"{host}:{port}", f"{host}: {port}", f"{host} port {port}"})
-        NET_PORT[0] = str(port)
     for host, port in server_targets():
         NET_HIDDEN.update({host, f"{host}:{port}", f"{host}: {port}", f"{host} port {port}"})
         NET_PORT[0] = str(port)
 
 
 def open_link(log):
-    """Return a control link to the host this player chose. There is no central server
-    any more: the address in the box is the PC of the player who hosts, and it is dialled
-    directly."""
+    """Return a control link to the first VPS that answers."""
     learn_net()
     errs = []
-    targets = [TARGET["addr"]] if TARGET.get("addr") else server_targets()
-    for host, port in targets:
+    for host, port in server_targets():
         link = VpsLink(host, port, log)
         try:
             link.connect()
@@ -750,7 +659,7 @@ def open_link(log):
 
 # ----------------------------------------------------------------- active room session
 class VpsNode:
-    """One active room: UDP relay through the VPS + the Wintun adapter."""
+    """One active room: a direct WireGuard tunnel to every other member + the Wintun adapter."""
 
     def __init__(self, link, room, log, ev):
         self.link, self.log, self.ev = link, log, ev
@@ -758,60 +667,49 @@ class VpsNode:
         self.rid = room["id"]
         self.uid = link.user["id"]
         self.key = bytes.fromhex(room["key"])
-        self.aead = AESGCM(self.key)
         self.vip = None
         self.peers = {}          # uid(int) -> state dict
-        self.byip = {}
         self.tx = self.rx = 0
         self.chat_cb = None
         self.running = False
-        self.srv_rtt = None
-        self.sock = None
+        self.wg = None
         self.tun = None
-        self.udp_ok = threading.Event()
-        self.udp_rejected = False
         self.hb = {}
 
-    # ---- helpers
-    def dgram(self, mode, target, payload):
-        h = b"V42D" + struct.pack("!I", self.rid) + bytes([mode])
-        if mode:
-            h += struct.pack("!I", target)
-        return h + payload
-
     def usend(self, data):
+        """One small datagram for the server's address service - never a game packet."""
+        if not self.wg:
+            return
         try:
-            self.sock.sendto(data, (self.link.host, self.link.port))
+            self.wg.sock.sendto(data, (self.link.host, self.link.port))
         except OSError:
             pass
 
     # ---- lifecycle
     def start(self):
         self.running = True
-        self.log(f"{APP_NAME} v{APP_VERSION} | Python {sys.version.split()[0]} | {platform.platform()}")
+        self.log(f"{APP_NAME} | Python {sys.version.split()[0]} | {platform.platform()}")
         self.log(fmt("Connecting to room '{room}'...", room=self.room["name"]))
         r = self.link.req("activate", room=self.rid)
         if not r.get("ok"):
             raise OSError(r.get("err") or "could not activate the room")
         self.firewall_rules()          # the allow rules must exist before the first packet
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        bigbuf(self.sock)
-        self.sock.settimeout(1)
-        try:
-            self.sock.ioctl(socket.SIO_UDP_CONNRESET, False)
-        except Exception:
-            pass
-        # somebody has to read the socket, otherwise the V42OK answer of the server is dropped
-        threading.Thread(target=self.watch, args=("udp", self.udp_loop), daemon=True).start()
-        threading.Thread(target=self.bind_loop, daemon=True).start()
-        if not self._wait_relay(15):
-            if self.udp_rejected:
-                raise OSError("The server rejected this session on UDP - sign out and sign in again.")
-            raise OSError("No answer from the relay. On the PC that hosts, allow UDP "
-                          f"{self.link.port} in Windows Firewall and forward it in the router, "
-                          "then enter the room again.")
+        self.wg = wg.Tunnel(self.log, self.key, self.uid).start()
+        self.wg.notice = self.on_notice
+        threading.Thread(target=self.watch, args=("bind", self.bind_loop), daemon=True).start()
+        r = self.link.req("net", room=self.rid, port=self.wg.port, lan=local_ip() or "",
+                          wg=self.wg.pub.hex())
+        if not r.get("ok"):
+            raise OSError(r.get("err") or "the server did not accept this connection")
+        if not self.vip:               # the first room state from the server holds it
+            st = self.link.req("room_state", room=self.rid)
+            if st.get("room"):
+                self.update_state(st["room"])
+        if not self.vip:
+            raise OSError("the server did not give this PC a virtual address")
         self.log("Preparing virtual adapter...")
         self.tun = Tun(ensure_wintun(self.log), IFACE)
+        self.wg.tun = self.tun
         self.tun.configure(self.vip)
         self.log(f"Your virtual IP: {self.vip}")
         for name, fn in (("maint", self.maint_loop),
@@ -857,21 +755,19 @@ class VpsNode:
         else:
             self.log("Firewall: some rules could not be added - games may be blocked")
 
-    def _wait_relay(self, secs):
-        end = time.time() + secs
-        while time.time() < end and not self.udp_ok.is_set() and not self.udp_rejected:
-            time.sleep(0.1)
-        return self.udp_ok.is_set()
+    def on_notice(self, data):
+        """The server answers the address ping with one word. A refusal means the token
+        this session uses is gone, so the player has to sign in once more."""
+        if data == b"V42BAD":
+            self.log("The server rejected this session - sign out and sign in again.")
 
     def bind_loop(self):
+        """Ask the server now and then what this PC looks like from the outside, so the
+        other members of the room always have a current address to knock at."""
         token = bytes.fromhex(self.link.token)
         while self.running:
-            if not self.udp_ok.is_set() or time.time() - self.last_udp > 8:
-                try:
-                    self.sock.sendto(b"V42BIND" + token, (self.link.host, self.link.port))
-                except OSError:
-                    pass
-            time.sleep(1.0 if not self.udp_ok.is_set() else 4.0)
+            self.usend(b"V42BIND" + token)
+            time.sleep(15)
 
     def stop(self):
         self.running = False
@@ -881,7 +777,7 @@ class VpsNode:
         except Exception:
             pass
         try:
-            self.sock.close()
+            self.wg.stop()
         except Exception:
             pass
         try:
@@ -890,10 +786,7 @@ class VpsNode:
             pass
         for p in self.peers.values():
             p.clear()
-        self.peers, self.byip = {}, {}
-
-    last_udp = 0.0
-    _ping_t = 0.0
+        self.peers = {}
 
     # ---- room state (from server pushes through the App)
     def update_state(self, room):
@@ -915,121 +808,59 @@ class VpsNode:
                 p["rtt"], p["timed_out"], p["last"] = None, False, time.time()
             cur[m["id"]] = p
         self.peers = cur
-        self.byip = {p["vip"]: uid for uid, p in self.peers.items() if p.get("vip")}
         if self.vip is None:  # first state: find myself
             for m in room.get("members", []):
                 if m["id"] == self.uid:
                     self.vip = m.get("vip")
+        self.sync_tunnel()
 
-    # ---- UDP channel
-    def udp_loop(self):
-        while self.running:
-            self.hb["udp"] = time.time()
+    def sync_tunnel(self):
+        """Hand the tunnel every other member: its virtual address, its WireGuard key and
+        the two addresses worth knocking at (its own network first, then the router's)."""
+        if not self.wg:
+            return
+        items = []
+        for m in self.room.get("members", []):
+            if m.get("id") == self.uid:
+                continue
+            net = m.get("net") or {}
             try:
-                data, addr = self.sock.recvfrom(2048)
-            except socket.timeout:
+                pub = bytes.fromhex(net.get("wg") or "")
+            except ValueError:
                 continue
-            except OSError:
-                if self.running:
-                    time.sleep(0.5)
+            if len(pub) != 32 or not m.get("vip"):
                 continue
-            if data == b"V42OK":
-                if not self.udp_ok.is_set():
-                    self.udp_ok.set()
-                    self.log("UDP relay ready")
-                self.last_udp = time.time()
-                continue
-            if data == b"V42PONG" and self._ping_t:
-                self.srv_rtt = (time.time() - self._ping_t) * 1000
-                self._ping_t = 0.0
-                continue
-            if data == b"V42BAD":
-                self.udp_rejected = True
-                self.log("ERROR: the server rejected the UDP session - relogin needed")
-                continue
-            if len(data) < 13:
-                continue
-            kind = data[0:1]
-            if kind not in (b"D", b"P", b"R"):
-                continue
-            sender = struct.unpack("!I", data[1:5])[0]
-            p = self.peers.get(sender)
-            if p:
-                p["last"] = time.time()
-                if p.get("timed_out"):
-                    p["timed_out"] = False
-                    self.log(f"{p.get('name', '?')} is back (connection restored)")
-            if kind == b"P":  # ping: echo it straight back through the server
-                self.usend(self.dgram(1, sender, b"R" + struct.pack("!I", self.uid) + data[5:13]))
-                continue
-            if kind == b"R":
-                ts = struct.unpack("!d", data[5:13])[0]
-                rtt = (time.time() - ts) * 1000
-                if p and 0 <= rtt < 5000:
-                    prev = p.get("rtt")
-                    p["rtt"] = rtt if prev is None else prev * 0.7 + rtt * 0.3
-                    p["acks"] += 1
-                continue
-            # data packet: room-key AES-GCM over kind(1) + sender(4) + nonce(12) + ciphertext
-            if len(data) < 33:
-                continue
-            try:
-                pkt = self.aead.decrypt(data[5:17], data[17:], b"vd")
-            except Exception:
-                continue
-            self.rx += len(pkt)
-            self.tun.write(pkt)
+            port = int(net.get("port") or 0)
+            eps = []
+            if net.get("lan") and port:
+                eps.append((net["lan"], port))
+            if net.get("wan") and net.get("wan_port"):
+                eps.append((net["wan"], int(net["wan_port"])))
+            items.append((m["id"], m["vip"], pub, eps))
+        self.wg.set_peers(items)
 
+    # ---- status of the direct tunnel
     def maint_loop(self):
-        last_ping = 0.0
         while self.running:
             now = time.time()
             self.hb["maint"] = now
-            alone = not any(p.get("online") for p in self.peers.values())
-            interval = 10.0 if alone else 2.0   # dormant room: far fewer keepalives
-            if now - last_ping >= interval:
-                last_ping = now
-                self._ping_t = time.time()      # my own latency, shown in the players list
-                self.usend(b"V42PING")
-                for uid, p in list(self.peers.items()):
-                    if not p.get("online"):
-                        continue
-                    self.usend(self.dgram(1, uid, b"P" + struct.pack("!I", self.uid) +
-                                          struct.pack("!d", time.time())))
-                    p["sent"] += 1
-                    if p["sent"] >= 15:
-                        loss = max(0.0, 100.0 * (1 - p["acks"] / p["sent"]))
-                        p["loss"] = p["loss"] * 0.5 + loss * 0.5
-                        p["sent"] = p["acks"] = 0
+            self.tx, self.rx = getattr(self.wg, "tx", 0), getattr(self.wg, "rx", 0)
             for uid, p in list(self.peers.items()):
-                if p.get("online") and now - p.get("last", 0) > 12 and not p.get("timed_out"):
+                st = self.wg.stats(uid) if self.wg else None
+                if not st:
+                    continue
+                p["rtt"], p["loss"] = st["rtt"], st["loss"]
+                if p.get("online") and st["last_rx"] and now - st["last_rx"] > 20 \
+                        and not p.get("timed_out"):
                     p["timed_out"] = True
                     p["rtt"] = None
-                    why = f"timeout: no answer from {p.get('name', '?')} for {now - p.get('last', 0):.0f}s"
+                    why = f"timeout: no answer from {p.get('name', '?')} for {now - st['last_rx']:.0f}s"
                     self.log(f"{p.get('name', '?')}: {why}")
                     self.ev({"t": "peer_timeout", "user": uid, "name": p.get("name"), "reason": why})
-            time.sleep(0.25)
-
-    def send_peer(self, uid, pkt):
-        if uid not in self.peers:
-            return
-        n = os.urandom(12)
-        payload = b"D" + struct.pack("!I", self.uid) + n + self.aead.encrypt(n, pkt, b"vd")
-        self.usend(self.dgram(1, uid, payload))
-        self.tx += len(pkt)
+            time.sleep(0.5)
 
     def on_tun_packet(self, pkt):
-        if len(pkt) < 20 or pkt[0] >> 4 != 4:
-            return
-        dst = socket.inet_ntoa(pkt[16:20])
-        uid = self.byip.get(dst)
-        if uid and uid in self.peers:
-            self.send_peer(uid, pkt)
-        elif dst == "255.255.255.255" or pkt[16] >= 224 or dst.endswith(".255.255"):
-            n = os.urandom(12)
-            payload = b"D" + struct.pack("!I", self.uid) + n + self.aead.encrypt(n, pkt, b"vd")
-            self.usend(self.dgram(0, 0, payload))
-            self.tx += len(pkt)
+        self.wg.send_packet(pkt)
 
     def send_chat(self, text):
         if not self.link.alive:
@@ -1037,12 +868,19 @@ class VpsNode:
         r = self.link.req("chat", text=text)
         return bool(r.get("ok"))
 
+    def best_rtt(self):
+        """The lowest round trip to another player: with a direct tunnel that is the
+        number that says how good this room is."""
+        vals = [p["rtt"] for p in self.peers.values() if p.get("rtt") is not None]
+        return min(vals) if vals else None
+
     def diag(self):
         now = time.time()
+        best = self.best_rtt()
         lines = [f"--- DIAGNOSTICS --- {time.strftime('%H:%M:%S')}",
                  f"Python {sys.version.split()[0]} | {platform.platform()}",
                  f"Link {'up' if self.link.alive else 'DOWN'}"
-                 f" | round trip {f'{self.srv_rtt:.0f}ms' if self.srv_rtt else '?'}",
+                 f" | peer round trip {f'{best:.0f}ms' if best is not None else '?'}",
                  f"Room {self.room.get('name')} #{self.rid} | virtual IP {self.vip}",
                  "Thread heartbeat (seconds ago): " + ", ".join(f"{k}={now - v:.0f}" for k, v in self.hb.items())
                  + f", tun={now - getattr(self.tun, 'last_loop', now):.0f}"]
@@ -1509,8 +1347,8 @@ TR = {
     "Saving the defaults failed": "ذخیره کردن پیش‌فرض‌ها نشد",
     "Permission failed: {err}": "تغییر اجازه انجام نشد: {err}",
     "Invite code copied - send it to a friend": "کد دعوت کپی شد - بفرستیش برای دوستت",
-    "The room has no invite code yet - leave the room and enter it again.":
-        "این اتاق هنوز کد دعوتی نداره؛ از اتاق بیرون بیا و دوباره واردش شو.",
+    "The room has no invite code yet - the server may need updating. Ask the team to run their start_server.bat again.":
+        "این اتاق هنوز کد دعوتی نداره؛ شاید سرور باید به‌روز بشه. از تیم بخواه start_server.bat رو دوباره اجرا کنه.",
     "You may not invite people into this room": "توی این اتاق نمی‌تونی کسی رو دعوت کنی",
     "Kick": "اخراج",
     "Remove admin": "برداشتن مدیر",
@@ -1590,7 +1428,6 @@ TR = {
     "Could not send - check the connection to the server":
         "فرستاده نشد - اتصال به سرور رو بررسی کن",
     "Log copied to clipboard": "گزارش کپی شد",
-    "Copied {addr} - send it to your friends": "{addr} کپی شد - برای دوستات بفرست",
     "Collecting diagnostics (a few seconds)...": "دارم اطلاعات عیب‌یابی رو جمع می‌کنم (چند ثانیه)...",
     "Invite loaded - log in to join the room.":
         "دعوت آماده‌ست - برای ورود به اتاق وارد شو.",
@@ -1684,26 +1521,6 @@ TR = {
     "Close chat": "بستن گفتگو",
     "(management)": "(مدیریت)",
     "Enter room": "ورود به اتاق",
-    # ------------------------------------------------- playit.gg tunnel
-    "Tunnel with playit.gg (no port to open)": "تونل با playit.gg (باز کردن پورت لازم نیست)",
-    "playit.gg tunnel": "تونل playit.gg",
-    "playit.gg gives this PC a public address and forwards the network to it. No port to open in the router, and no server of ours in the path. A TCP+UDP tunnel needs playit Premium; the free plan refuses it.":
-        "playit.gg به این سیستم یک آدرس عمومی می‌دهد و شبکه را به آن می‌رساند. نه پورتی در روتر باز می‌کنی، نه ترافیک از سرور ما رد می‌شود. تونل TCP+UDP اشتراک Premium می‌خواهد؛ پلن رایگان آن را نمی‌دهد.",
-    "Agent secret key (playit.gg/account/agents)": "کلید مخفی agent (از playit.gg/account/agents)",
-    "paste the key here": "کلید را اینجا بچسبان",
-    "Get a key": "گرفتن کلید",
-    "Start tunnel": "شروع تونل",
-    "Stop tunnel": "قطع تونل",
-    "Host directly instead (no playit.gg)": "مستقیم هاست کن (بدون playit.gg)",
-    "Host directly now (no account needed)": "همین حالا مستقیم هاست کن (حساب لازم نیست)",
-    "Starting...": "در حال شروع...",
-    "Working...": "در حال کار...",
-    "Paste the playit agent secret key first.": "اول کلید مخفی agent را بچسبان.",
-    "Tunnel is up. Everyone joins with {addr}": "تونل بالاست. همه با {addr} وصل می‌شوند",
-    "Tunnel stopped. The address stops working.": "تونل قطع شد. آن آدرس دیگر کار نمی‌کند.",
-    "Tunnel is up, but playit has not given the address yet. Open playit.gg/account/tunnels.":
-        "تونل بالاست، ولی playit هنوز آدرس نداده. playit.gg/account/tunnels را باز کن.",
-    "The tunnel did not start.": "تونل شروع نشد.",
 }
 # a segmented button hands back whatever it shows, so the handlers need the way home
 UNTR = {v: k for k, v in reversed(list(TR.items()))}
@@ -2464,11 +2281,6 @@ class App(ctk.CTk):
     def q_put(self, s):
         self.q.put(mask_net(s))        # the address of the network never reaches a screen
 
-    def q_put_raw(self, s):
-        """Host-mode lines carry this PC's own address, and the player must read it and
-        send it on; the network mask would turn it into 'the network'."""
-        self.q.put(s)
-
     def q_putf(self, template, **pieces):
         """A log line said from a template. Keeping the shape and its pieces, instead of the
         finished sentence, is what lets the log be told again after a language switch."""
@@ -2831,9 +2643,7 @@ class App(ctk.CTk):
         if self.logo_img:
             Label(inner, image=self.logo_img, text="").pack(pady=(0, 4))
         Label(inner, text="Play together over a virtual local network.",
-                     font=(FONT, 13), text_color=MUTED, justify="center").pack(pady=(6, 2))
-        Label(inner, text=f"v{APP_VERSION} - no server needed: one player hosts",
-                     font=(FONT, 10), text_color=MUTED, justify="center").pack(pady=(0, 12))
+                     font=(FONT, 13), text_color=MUTED, justify="center").pack(pady=(6, 14))
         self.cap(inner, "Username")
         self.l_user = self.entry(inner, "Username")
         self.l_user.pack(fill="x")
@@ -2847,31 +2657,6 @@ class App(ctk.CTk):
         self.l_remember.pack(anchor="w", pady=(14, 0))
         if cfg.get("token"):
             self.l_remember.select()
-        # no VPS any more: one player hosts, and the others type that PC's address once
-        self.cap(inner, "Host address (your friend's PC)")
-        hr = ctk.CTkFrame(inner, fg_color="transparent")
-        hr.pack(fill="x")
-        self.l_host = self.entry(hr, "ip or ip:port")
-        self.l_host.pack(side="left", fill="x", expand=True)
-        saved = cfg.get("host") or ""        # nothing means "not connected yet", never a host
-        self.l_host.insert(0, saved)
-        self.b_host = self.btn(inner, "Host a network on this PC", self.host_here, CARD2, LINE, h=36)
-        self.b_host.pack(fill="x", pady=(8, 0))
-        # the router is the one step most players cannot do: playit.gg removes it
-        self.b_tun = self.btn(inner, "Tunnel with playit.gg (no port to open)",
-                              self.tunnel_panel, "transparent", CARD2, h=32,
-                              border_width=1, border_color=LINE)
-        self.b_tun.pack(fill="x", pady=(6, 0))
-        # two clickable lines: the address for the internet, and the one for this network
-        self.card_box = ctk.CTkFrame(inner, fg_color="transparent")
-        self.card_box.pack(fill="x", pady=(6, 0))
-        self.lbl_host = Label(self.card_box, text="", font=(FONT, 11), text_color=MUTED,
-                              wraplength=420, justify="left", cursor="hand2")
-        self.lbl_host.pack(fill="x")
-        self.lbl_lan = Label(self.card_box, text="", font=(FONT, 11), text_color=MUTED,
-                             wraplength=420, justify="left", cursor="hand2")
-        for w in (self.lbl_host, self.lbl_lan):
-            w.bind("<Button-1>", lambda e, w=w: self.copy_host_addr(w))
         self.mode_btn = Seg(
             inner, values=["Login", "Register"], command=lambda v: None, height=38, font=(FONT, 13, "bold"),
             selected_color=ACC, selected_hover_color=ACC_H, unselected_color=CARD2, unselected_hover_color=LINE,
@@ -2898,16 +2683,6 @@ class App(ctk.CTk):
             return
         register = un(self.mode_btn.get()) == "Register"
         remember = bool(self.l_remember.get())
-        host_addr = self.l_host.get().strip()
-        if not host_addr:
-            setw(self.lbl_login_err, text=T("Enter the address of the PC that hosts the room."))
-            return
-        if not set_target(host_addr):
-            setw(self.lbl_login_err, text="Enter the address of the PC that hosts the room.")
-            return
-        cfg = load_cfg()
-        cfg["host"] = host_addr
-        save_cfg(cfg)
         self.busy = True
         setw(self.b_auth, text="Please wait...", state="disabled")
 
@@ -2925,7 +2700,8 @@ class App(ctk.CTk):
                              "staff": r.get("staff"),
                              "server": f"{link.host}:{link.port}", "user": r["user"]["name"]})
             except Exception as ex:
-                self.uq.put({"t": "auth_fail", "err": reach_error(host_addr, ex)})
+                self.uq.put({"t": "auth_fail", "err": mask_net(f"Cannot reach the {APP_NAME} network: {ex}")
+                                 + net_hint(ex)})
         threading.Thread(target=work, daemon=True).start()
 
     def try_token_login(self):
@@ -2938,8 +2714,6 @@ class App(ctk.CTk):
 
         def work():
             try:
-                saved = load_cfg().get("host") or f"127.0.0.1:{DEFAULT_PORT}"
-                set_target(saved)
                 link = open_link(self.q_put)
                 r = link.req("login_token", token=token)
                 if r.get("ok"):
@@ -2952,10 +2726,7 @@ class App(ctk.CTk):
                 self.uq.put({"t": "auth_fail", "err": ""})   # silent: just show the login form
                 link.close()
             except Exception:
-                # not silent when the saved address was a friend's PC: a home line changes
-                # its public IP, and then the old address stops answering
-                self.uq.put({"t": "auth_fail",
-                             "err": stale_host_hint(load_cfg().get("host") or "")})
+                self.uq.put({"t": "auth_fail", "err": ""})
         threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------------ landing page
@@ -3409,233 +3180,9 @@ class App(ctk.CTk):
             self.rebuild_friends()
 
     # ------------------------------------------------------------ auth events
-    def host_here(self):
-        """Start the whole network in this app. The address in the box becomes this PC,
-        so the host signs in to his own machine."""
-        if getattr(self, "host", None) and self.host.running:
-            self.l_host.delete(0, "end")
-            self.l_host.insert(0, f"127.0.0.1:{self.host.port}")
-            self.host_shown = self.host.address
-            self.paint_card()
-            return
-        setw(self.b_host, text="Starting...", state="disabled")
-        self.q_put(f"Starting the network on this PC (v{APP_VERSION})...")
-
-        def work():
-            try:
-                from vlan42_host import HostRuntime
-                h = HostRuntime(self.q_put_raw, DEFAULT_PORT)
-                ok = h.start()
-                self.uq.put({"t": "host_ready", "ok": ok, "addr": h.address,
-                             "err": h.error, "host": h})
-            except Exception as ex:
-                self.uq.put({"t": "host_ready", "ok": False, "err": str(ex)})
-        threading.Thread(target=work, daemon=True).start()
-
-    def on_host_ready(self, ev):
-        setw(self.b_host, text="Host a network on this PC", state="normal")
-        if not ev.get("ok"):
-            self.lbl_lan.pack_forget()
-            setw(self.lbl_host, text=fmt("Could not host: {err}", err=ev.get("err") or "?"),
-                 text_color=RED)
-            self.lbl_host._addr = ""
-            return
-        self.host = ev.get("host")
-        self.l_host.delete(0, "end")
-        self.l_host.insert(0, f"127.0.0.1:{self.host.port}")
-        cfg = load_cfg()
-        cfg["host"] = f"127.0.0.1:{self.host.port}"
-        save_cfg(cfg)
-        self.host_shown = self.host.address
-        self.paint_card()
-
-    def host_addresses(self):
-        """The two addresses the card offers: the one friends elsewhere type, and the one
-        that works for players in this house without any router change."""
-        h = self.host
-        pub = h.address if h else ""
-        lan = f"{h.local_ip}:{h.port}" if h and h.local_ip else ""
-        if lan.startswith("127.") or lan == pub:
-            lan = ""
-        return pub, lan
-
-    def paint_card(self, color=ACC):
-        """One label per address, and each label carries its own address, so a click hands
-        over exactly the one the player pointed at."""
-        pub, lan = self.host_addresses()
-        self.show_card_line(self.lbl_host,
-                            fmt("Hosting now - friends join with {addr}", addr=pub), pub, color)
-        if lan:
-            self.show_card_line(self.lbl_lan, fmt("On this network: {addr}", addr=lan), lan, color)
-            if not self.lbl_lan.winfo_manager():
-                self.lbl_lan.pack(fill="x", pady=(2, 0))
-        else:
-            self.lbl_lan.pack_forget()
-
-    def show_card_line(self, w, text, addr, color):
-        setw(w, text=text, text_color=color)
-        w._addr, w._src, w.orig_color = addr, text, color
-
-    def copy_host_addr(self, w):
-        """A click on a card line copies that address and says so in the log; the line itself
-        answers with a tick for a moment, like a player row does."""
-        addr = getattr(w, "_addr", "")
-        if not addr:
-            return
-        self.copy_text(addr)
-        self.flash(w, "Copied ✓")
-        self.q_put_raw(fmt("Copied {addr} - send it to your friends", addr=addr))
-
-    def sync_host_address(self):
-        """A home line can get a new public IP while the network is running. The line on
-        the card then has to follow, or friends type an address that no longer answers."""
-        h = getattr(self, "host", None)
-        if not (h and h.running) or h.address == getattr(self, "host_shown", None):
-            return
-        self.host_shown = h.address
-        self.paint_card()
-        self.q_put_raw(fmt("New address: {addr} - send it to your friends again",
-                           addr=h.address))
-
-    # ------------------------------------------------------------ playit tunnel
-    def tunnel_panel(self):
-        """The playit.gg window: one secret key, one button, and an address to share."""
-        if getattr(self, "twin", None) and self.twin.winfo_exists():
-            self.twin.deiconify()
-            self.twin.lift()
-            return
-        w = self.twin = ctk.CTkToplevel(self)
-        w.geometry("600x500")
-        w.configure(fg_color=BG)
-        self.brand(w, "playit.gg tunnel")
-        body = ctk.CTkFrame(w, fg_color="transparent")
-        body.pack(fill="both", expand=True, padx=20, pady=12)
-        Label(body, text="playit.gg gives this PC a public address and forwards the network "
-                         "to it. No port to open in the router, and no server of ours in "
-                         "the path. A TCP+UDP tunnel needs playit Premium; the free plan "
-                         "refuses it.", font=(FONT, 12), text_color=MUTED, wraplength=540,
-              justify="left").pack(fill="x")
-        self.cap(body, "Agent secret key (playit.gg/account/agents)")
-        self.t_secret = self.entry(body, "paste the key here", show="•")
-        self.t_secret.pack(fill="x")
-        saved = load_cfg().get("playit_secret") or ""
-        if saved:
-            self.t_secret.insert(0, saved)
-        row = ctk.CTkFrame(body, fg_color="transparent")
-        row.pack(fill="x", pady=(10, 0))
-        self.btn(row, "Get a key", lambda: webbrowser.open(vlan42_tunnel.AGENT_PAGE),
-                 CARD2, LINE, h=34, width=110).pack(side="left")
-        self.b_tstart = self.btn(row, "Start tunnel", self.tunnel_start, h=34)
-        self.b_tstart.pack(side="left", fill="x", expand=True, padx=(8, 0))
-        self.b_tstop = self.btn(row, "Stop tunnel", self.tunnel_stop, CARD2, LINE,
-                                h=34, width=110, state="disabled")
-        self.b_tstop.pack(side="left", padx=(8, 0))
-        self.b_direct = self.btn(body, "Host directly instead (no playit.gg)",
-                                 self.tunnel_direct, h=34)
-        self.b_direct.pack(fill="x", pady=(8, 0))
-        self.t_status = Label(body, text="", font=(FONT, 12), text_color=MUTED,
-                              wraplength=540, justify="left")
-        self.t_status.pack(fill="x", pady=(10, 0))
-        self.t_log = ctk.CTkTextbox(body, height=150, font=(FONT, 11), fg_color=CARD2,
-                                    text_color=TXT, border_width=1, border_color=LINE)
-        self.t_log.pack(fill="both", expand=True, pady=(10, 0))
-        self.t_log.configure(state="disabled")
-        if getattr(self, "tunnel", None):
-            self.tunnel_buttons(False, True)
-            setw(self.t_status, text=fmt("Tunnel is up. Everyone joins with {addr}",
-                                         addr=self.tunnel.address), text_color=ACC)
-
-    def tunnel_log(self, line):
-        """Called from the worker thread: the queue paints it on the window."""
-        self.uq.put({"t": "tunnel_log", "line": line})
-
-    def tunnel_print(self, line):
-        if getattr(self, "t_log", None) and self.t_log.winfo_exists():
-            self.t_log.configure(state="normal")
-            self.t_log.insert("end", line + "\n")
-            self.t_log.see("end")
-            self.t_log.configure(state="disabled")
-
-    def tunnel_buttons(self, start, stop):
-        setw(self.b_tstart, state="normal" if start else "disabled",
-             text="Start tunnel")
-        setw(self.b_tstop, state="normal" if stop else "disabled")
-
-    def tunnel_start(self):
-        secret = self.t_secret.get().strip()
-        if not secret:
-            setw(self.t_status, text="Paste the playit agent secret key first.", text_color=RED)
-            return
-        cfg = load_cfg()
-        cfg["playit_secret"] = secret
-        save_cfg(cfg)
-        self.tunnel_buttons(False, False)
-        setw(self.b_tstart, text="Starting...")
-        setw(self.t_status, text="Working...", text_color=MUTED)
-
-        def work():
-            try:
-                if not (getattr(self, "host", None) and self.host.running):
-                    self.tunnel_log("Starting the network on this PC first...")
-                    from vlan42_host import HostRuntime
-                    h = HostRuntime(self.q_put_raw, DEFAULT_PORT)
-                    if not h.start():
-                        raise RuntimeError(h.error or "the network did not start")
-                    self.uq.put({"t": "tunnel_host", "host": h})
-                tm = vlan42_tunnel.Tunnel(self.tunnel_log)
-                tm.start(secret, DEFAULT_PORT)
-                self.uq.put({"t": "tunnel_ready", "tunnel": tm})
-            except Exception as ex:
-                self.uq.put({"t": "tunnel_fail", "err": str(ex),
-                             "plan": isinstance(ex, vlan42_tunnel.PlanError)})
-        threading.Thread(target=work, daemon=True).start()
-
-    def tunnel_ready(self, ev):
-        self.tunnel = ev["tunnel"]
-        self.tunnel_buttons(False, True)
-        addr = self.tunnel.address
-        if not addr:
-            setw(self.t_status, text="Tunnel is up, but playit has not given the address "
-                                     "yet. Open playit.gg/account/tunnels.", text_color=YELLOW)
-            return
-        setw(self.t_status, text=fmt("Tunnel is up. Everyone joins with {addr}", addr=addr),
-             text_color=ACC)
-        self.l_host.delete(0, "end")
-        self.l_host.insert(0, addr)
-        cfg = load_cfg()
-        cfg["host"] = addr
-        save_cfg(cfg)
-
-    def tunnel_failed(self, ev):
-        self.tunnel_buttons(True, False)
-        setw(self.t_status, text=ev.get("err") or "The tunnel did not start.", text_color=RED)
-        if ev.get("plan"):
-            setw(self.b_direct, text="Host directly now (no account needed)")
-        self.tunnel_log("Error: " + (ev.get("err") or "?"))
-
-    def tunnel_direct(self):
-        """One click away from playit: the app opens the port itself and shows the address."""
-        tm, self.tunnel = getattr(self, "tunnel", None), None
-        if tm:
-            threading.Thread(target=tm.stop, daemon=True).start()
-        if getattr(self, "twin", None) and self.twin.winfo_exists():
-            self.twin.destroy()
-        self.host_here()
-
-    def tunnel_stop(self):
-        tm, self.tunnel = getattr(self, "tunnel", None), None
-        if tm:
-            threading.Thread(target=tm.stop, daemon=True).start()
-        self.tunnel_buttons(True, False)
-        setw(self.t_status, text="Tunnel stopped. The address stops working.", text_color=MUTED)
-
     def on_auth_ok(self, ev):
         self.link = ev["link"]
         self.staff = bool(ev.get("staff"))
-        if getattr(self, "host", None) and self.host.running:
-            # whoever hosts this network runs its console; the server says so at once
-            threading.Thread(target=lambda: self.host.admin(f"set admin {ev['user']}"),
-                             daemon=True).start()
         self.link.push_cb = lambda p: self.uq.put(p)
         self.link.down_cb = self.on_link_down
         self.my_name = ev["user"]
@@ -3921,40 +3468,12 @@ class App(ctk.CTk):
         threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------------ room session
-    def reset_room_view(self):
-        """Let go of everything that belonged to the room this player just left. A new room
-        must never inherit the old one's chat, roster, join requests or invites."""
-        self.chat_clear()
-        self.chat_in.set("")
-        self.role_key = None
-        self.typing_room = {}
-        self.type_t = {}
-        self.jreq, self.jreq_n = [], 0
-        self.role_defaults = None
-        self.invite_text = ""
-        self.await_enter = None
-        for w in (self.awin, self.jwin):
-            if w:
-                try:
-                    w.destroy()
-                except Exception:
-                    pass
-        self.awin = self.jwin = None
-        for row in self.rows.values():
-            try:
-                row[0].destroy()
-            except Exception:
-                pass
-        self.rows = {}
-        self.update_badges()
-
     def enter_room(self, room):
         if not room or not self.link:
             return
         if self.inside(room):
             self.select_tab("room")
             return
-        self.reset_room_view()
         if self.node:
             old = self.node
             self.node, self.busy, self.room_name = None, True, room["name"]
@@ -4019,7 +3538,6 @@ class App(ctk.CTk):
             self.busy = False
             self.q_put("Left the room")
             self.refresh_rooms()
-            self.after(0, self.reset_room_view)
         threading.Thread(target=stop, daemon=True).start()
 
     def cleanup(self, node):
@@ -4062,8 +3580,8 @@ class App(ctk.CTk):
         tick, exactly like a player line does when it hands over an IP. No window to chase."""
         code = self.invite_code()
         if not code:
-            self.notify("Invite code", "The room has no invite code yet - leave the room "
-                                       "and enter it again.")
+            self.notify("Invite code", "The room has no invite code yet - the server may "
+                                       "need updating. Ask the team to run their start_server.bat again.")
             return
         self.copy_text(code)
         self.flash(self.b_inv, "Copied ✓")
@@ -4083,7 +3601,7 @@ class App(ctk.CTk):
                   ("created", "Made", 140)),
         "Traffic": (("name", "Name", 0), ("day", "Day", 140), ("bytes", "Data", 80)),
     }
-    CON_ACT = {"Users": (142, 112), "Rooms": (96, 92, 116), "Traffic": ()}
+    CON_ACT = {"Users": (142,), "Rooms": (96, 92, 116), "Traffic": ()}
 
     def admin(self, cmd):
         """One line to the server's management commands, over the same encrypted channel.
@@ -4275,9 +3793,6 @@ class App(ctk.CTk):
                     self.btn(row, act, lambda who=str(r.get("name")), on=not r.get("staff"):
                              self.set_team(who, on), CARD2, LINE, h=26, width=130
                              ).grid(row=0, column=len(cols), padx=6, pady=4)
-                    self.btn(row, "Set password", lambda who=str(r.get("name")):
-                             self.set_user_password(who), CARD2, LINE, h=26, width=104
-                             ).grid(row=0, column=len(cols) + 1, padx=(0, 6), pady=4)
                 else:
                     save = self.btn(row, "Save", None, ACC, ACC_H, h=26, width=84)
                     save.configure(command=lambda rid=r.get("id"), n=nm, e=lim:
@@ -4290,20 +3805,6 @@ class App(ctk.CTk):
                     self.btn(row, "Enter room", lambda rid=r.get("id"): self.enter_room_admin(rid),
                              CARD2, LINE, h=26, width=110).grid(row=0, column=len(cols) + 2,
                                                                 padx=(0, 6), pady=4)
-
-    def set_user_password(self, who):
-        """The host gives a player a new password. The server closes every session of
-        that account, so the old password stops working everywhere at once."""
-        from tkinter import simpledialog
-        pw = simpledialog.askstring(f"{APP_NAME} - Set password",
-                                    fmt("New password for {name}:", name=who),
-                                    parent=self.cwin, show="•")
-        if not pw:
-            return
-        if len(pw.strip()) < 4:
-            self.notify("Management", T("A password needs at least 4 characters"))
-            return
-        self.send_admin(f"set password {who} {pw.strip()}")
 
     def set_team(self, who, on):
         """Move one account in or out of the team. The server only ever listens when the
@@ -5126,7 +4627,6 @@ class App(ctk.CTk):
                 self.mirror_all(True)
             except Exception:
                 pass
-        self.sync_host_address()
         if self.need_wintun and not self.busy:
             self.need_wintun = False
             self.ask_wintun()
@@ -5188,16 +4688,6 @@ class App(ctk.CTk):
             self.on_auth_ok(ev)
         elif t == "auth_fail":
             self.on_auth_fail(ev)
-        elif t == "host_ready":
-            self.on_host_ready(ev)
-        elif t == "tunnel_log":
-            self.tunnel_print(ev.get("line", ""))
-        elif t == "tunnel_ready":
-            self.tunnel_ready(ev)
-        elif t == "tunnel_fail":
-            self.tunnel_failed(ev)
-        elif t == "tunnel_host":
-            self.host = ev["host"]
         elif t == "pwd_ans":
             self.password_answer(ev["r"])
         elif t == "con_rows":
@@ -5510,9 +5000,10 @@ class App(ctk.CTk):
                 # my own line: the round trip to the VPS is the number that matters
                 setw(dot, text_color=GREEN)
                 setw(info, text=self.peer_vip(n, pid) or n.vip or "")
-                if n.srv_rtt:
-                    setw(ping, text=f"{n.srv_rtt:.0f} ms",
-                         text_color=GREEN if n.srv_rtt < 60 else YELLOW if n.srv_rtt < 120 else RED)
+                mine_rtt = n.best_rtt()
+                if mine_rtt is not None:
+                    setw(ping, text=f"{mine_rtt:.0f} ms",
+                         text_color=GREEN if mine_rtt < 60 else YELLOW if mine_rtt < 120 else RED)
                 else:
                     setw(ping, text="...", text_color=YELLOW)
                 online += 1
@@ -5594,14 +5085,6 @@ class App(ctk.CTk):
 
     def _finish_close(self):
         try:
-            # the tunnel is a child process: closing the app must close it too, or playit
-            # keeps its port and its address alive with nothing behind them
-            tm, self.tunnel = getattr(self, "tunnel", None), None
-            if tm:
-                tm.stop()
-        except Exception:
-            pass
-        try:
             faulthandler.cancel_dump_traceback_later()
             if self.hangf:
                 self.hangf.close()
@@ -5622,15 +5105,12 @@ if __name__ == "__main__":
     if os.name != "nt":
         sys.exit("This version supports Windows only.")
     if not is_admin():
-        if relaunch_as_admin():
-            sys.exit()
-        ctypes.windll.user32.MessageBoxW(
-            0,
-            f"{APP_NAME} needs Administrator to build the virtual network adapter.\n\n"
-            "Press Yes when Windows asks for permission.\n"
-            "If the file sits on a mapped drive, a USB stick or inside a zip, copy it to "
-            "your Desktop first and run it again.",
-            APP_NAME, 0x30)
+        args = sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv
+        exe = sys.executable
+        if not getattr(sys, "frozen", False):
+            pyw = exe.replace("python.exe", "pythonw.exe")
+            exe = pyw if os.path.exists(pyw) else exe
+        ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, " ".join(f'"{a}"' for a in args), None, 1)
         sys.exit()
     if already_running():
         ctypes.windll.user32.MessageBoxW(0, f"{APP_NAME} is already running.", APP_NAME, 0x40)
@@ -5645,7 +5125,7 @@ if __name__ == "__main__":
     except Exception:
         err = traceback.format_exc()
         try:
-            with open(os.path.join(STATE_DIR, "vlan42_crash.txt"), "a", encoding="utf-8") as f:
+            with open(os.path.join(APP_DIR, "vlan42_crash.txt"), "a", encoding="utf-8") as f:
                 f.write(time.strftime("%Y-%m-%d %H:%M:%S\n") + err + "\n")
         except OSError:
             pass
