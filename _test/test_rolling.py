@@ -56,13 +56,13 @@ def dice_uses_secrets():
     seen = []
     real = (vp.secrets.token_urlsafe, vp.secrets.choice, vp.secrets.randbelow)
     try:
-        vp.secrets.token_urlsafe = lambda n: (seen.append(("bytes", n)), "X" * 32)[1]
+        vp.secrets.token_urlsafe = lambda n: (seen.append(("bytes", n)), "X" * 8)[1]
         vp.secrets.choice = lambda seq: (seen.append(("pick", len(seq))), seq[0])[1]
         vp.secrets.randbelow = lambda n: (seen.append(("below", n)), 7)[1]
         vp.roll_password()
     finally:
         vp.secrets.token_urlsafe, vp.secrets.choice, vp.secrets.randbelow = real
-    return seen == [("bytes", 24)], str(seen)
+    return seen == [("bytes", 6)], str(seen)
 
 
 def invite_checks():
@@ -101,10 +101,10 @@ def invite_checks():
 
 def client_checks():
     pwds = [vp.roll_password() for _ in range(300)]
-    check("the password dice gives 32 url-safe characters",
-          all(re.fullmatch(r"[A-Za-z0-9_-]{32}", p) for p in pwds), pwds[0])
+    check("the password dice gives 8 url-safe characters",
+          all(re.fullmatch(r"[A-Za-z0-9_-]{8}", p) for p in pwds), pwds[0])
     raw = base64.urlsafe_b64decode(pwds[0] + "=" * (-len(pwds[0]) % 4))
-    check("one throw is 24 bytes = 192 bits", len(raw) == 24, str(len(raw)))
+    check("one throw is 6 bytes = 48 bits", len(raw) == 6, str(len(raw)))
     check("no two throws ever match", len(set(pwds)) == len(pwds))
     pool, detail = dice_uses_secrets()
     check("the dice ask the OS pool, never random()", pool is True, detail)

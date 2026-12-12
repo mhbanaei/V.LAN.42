@@ -571,9 +571,9 @@ class Server:
         uid = c.user["id"]
         name = (m.get("name") or "").strip()[:32] or "room"
         pwd = (m.get("pwd") or "").strip()
-        if not (3 <= len(name)) or len(pwd) < 6:
+        if not (3 <= len(name)) or len(pwd) < 6 or len(pwd) > 8:
             return {"t": "create_room", "ok": False,
-                    "err": "Room name min 3 chars, room password min 6 chars (use the dice)"}
+                    "err": "Room name min 3 chars, room password min 6 chars, max 8 (use the dice)"}
         if self.membership_count(uid) >= MAX_ROOMS_PER_USER:
             return {"t": "create_room", "ok": False,
                     "err": f"You are in {MAX_ROOMS_PER_USER} rooms already - remove one from your list first"}

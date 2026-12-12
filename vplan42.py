@@ -38,7 +38,20 @@ except Exception:
     winmm = None
 
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
-CFG_FILE = os.path.join(APP_DIR, "vlan42.json")
+# Keep the saved session where it can actually be written: next to the app when that
+# folder is writable, otherwise in the user's own app-data folder. A read-only install
+# folder (for example Program Files) must never silently break "remember me".
+_cfg_dir = APP_DIR
+try:
+    os.makedirs(_cfg_dir, exist_ok=True)
+    _probe = os.path.join(_cfg_dir, ".v42_write_probe")
+    with open(_probe, "w") as _f:
+        _f.write("")
+    os.remove(_probe)
+except OSError:
+    _cfg_dir = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "V LAN 42")
+    os.makedirs(_cfg_dir, exist_ok=True)
+CFG_FILE = os.path.join(_cfg_dir, "vlan42.json")
 IFACE = "V-Lan-42"
 APP_NAME = "V LAN 42"
 LOGO_FILE = "V.Lan.42.ico"
@@ -114,6 +127,7 @@ def load_cfg():
 
 def save_cfg(cfg):
     try:
+        os.makedirs(os.path.dirname(CFG_FILE), exist_ok=True)
         tmp = CFG_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=1)
@@ -1229,9 +1243,9 @@ def refamily(w, family):
 
 
 # the host names the room themselves; the secret of a room is its password,
-# and that is 32 characters of OS randomness nobody can guess
+# and that is 8 characters of OS randomness nobody can guess
 def roll_password():
-    return secrets.token_urlsafe(24)      # 32 characters, no guessable pattern
+    return secrets.token_urlsafe(6)      # 8 characters, no guessable pattern
 
 
 _CLIP_KEYS = {65: "sel", 67: "<<Copy>>", 86: "<<Paste>>", 88: "<<Cut>>"}

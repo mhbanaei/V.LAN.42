@@ -119,7 +119,7 @@ Inside the app:
 
 * **Rooms** - the rooms you host or belong to, with a crown on the one you own. Up to
   **3 rooms per account**. Create a room by typing its name and pressing the dice for the
-  password; the password is 32 characters from the operating system's entropy pool.
+  password; the password is 8 characters from the operating system's entropy pool.
   Entering another room leaves the one you are in by itself - no *Leave room* first - and
   the room you already stand in shows **Open** instead of *Enter*, so a click there just
   takes you to its page.

@@ -236,9 +236,9 @@ def main():
     check("the room name is an empty field you type yourself", app.h_room.value() == "",
           repr(app.h_room.value()))
     check("the password is already rolled when the page opens",
-          len(app.h_pwd.get()) == 32 and app.h_room.value() == "", repr(app.h_pwd.get()))
+          len(app.h_pwd.get()) == 8 and app.h_room.value() == "", repr(app.h_pwd.get()))
     app.roll()
-    check("the dice throws a 32-character password", len(app.h_pwd.get()) == 32,
+    check("the dice throws an 8-character password", len(app.h_pwd.get()) == 8,
           str(len(app.h_pwd.get())))
     check("the dice never names the room", app.h_room.value() == "")
     app.h_room.set("war room")
