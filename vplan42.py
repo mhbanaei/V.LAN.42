@@ -8,9 +8,7 @@ How it works:
                     vlan42_servers.txt shipped with the app can override that for the team.
   * Signaling     : TCP control channel, X25519 handshake + AES-GCM session encryption
                     (login/register, rooms, friends, kick/ban, roles, chat)
-  * Data          : direct player-to-player WireGuard tunnel (vlan42_wg) - the shortest
-                    way between the two PCs, so the lowest possible ping. No game packet
-                    ever touches the server.
+  * Data          : every game packet goes through the VPS UDP relay - one hop, low stable ping
   * Virtual net   : Wintun adapter, each member gets 10.77.x.y assigned by the server
   * Firewall      : one-time rules (the program + game ports from 10.77.0.0/16 only)
 
@@ -30,7 +28,6 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import customtkinter as ctk
-import vlan42_wg as wg
 try:
     import winsound
 except ImportError:
@@ -659,7 +656,7 @@ def open_link(log):
 
 # ----------------------------------------------------------------- active room session
 class VpsNode:
-    """One active room: a direct WireGuard tunnel to every other member + the Wintun adapter."""
+    """One active room: UDP relay through the VPS + the Wintun adapter."""
 
     def __init__(self, link, room, log, ev):
         self.link, self.log, self.ev = link, log, ev
@@ -667,21 +664,30 @@ class VpsNode:
         self.rid = room["id"]
         self.uid = link.user["id"]
         self.key = bytes.fromhex(room["key"])
+        self.aead = AESGCM(self.key)
         self.vip = None
         self.peers = {}          # uid(int) -> state dict
+        self.byip = {}
         self.tx = self.rx = 0
         self.chat_cb = None
         self.running = False
-        self.wg = None
+        self.srv_rtt = None
+        self.sock = None
         self.tun = None
+        self.udp_ok = threading.Event()
+        self.udp_rejected = False
         self.hb = {}
 
+    # ---- helpers
+    def dgram(self, mode, target, payload):
+        h = b"V42D" + struct.pack("!I", self.rid) + bytes([mode])
+        if mode:
+            h += struct.pack("!I", target)
+        return h + payload
+
     def usend(self, data):
-        """One small datagram for the server's address service - never a game packet."""
-        if not self.wg:
-            return
         try:
-            self.wg.sock.sendto(data, (self.link.host, self.link.port))
+            self.sock.sendto(data, (self.link.host, self.link.port))
         except OSError:
             pass
 
@@ -694,22 +700,27 @@ class VpsNode:
         if not r.get("ok"):
             raise OSError(r.get("err") or "could not activate the room")
         self.firewall_rules()          # the allow rules must exist before the first packet
-        self.wg = wg.Tunnel(self.log, self.key, self.uid).start()
-        self.wg.notice = self.on_notice
-        threading.Thread(target=self.watch, args=("bind", self.bind_loop), daemon=True).start()
-        r = self.link.req("net", room=self.rid, port=self.wg.port, lan=local_ip() or "",
-                          wg=self.wg.pub.hex())
-        if not r.get("ok"):
-            raise OSError(r.get("err") or "the server did not accept this connection")
-        if not self.vip:               # the first room state from the server holds it
-            st = self.link.req("room_state", room=self.rid)
-            if st.get("room"):
-                self.update_state(st["room"])
-        if not self.vip:
-            raise OSError("the server did not give this PC a virtual address")
+        self.udp_ok.clear()            # a reused node starts with a clean relay answer
+        self.udp_rejected = False
+        self.last_udp = 0.0
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        bigbuf(self.sock)
+        self.sock.settimeout(1)
+        try:
+            self.sock.ioctl(socket.SIO_UDP_CONNRESET, False)
+        except Exception:
+            pass
+        # somebody has to read the socket, otherwise the V42OK answer of the server is dropped
+        threading.Thread(target=self.watch, args=("udp", self.udp_loop), daemon=True).start()
+        threading.Thread(target=self.bind_loop, daemon=True).start()
+        if not self._wait_relay(15):
+            if self.udp_rejected:
+                raise OSError("The server rejected this session on UDP - sign out and sign in again.")
+            raise OSError("No answer from the relay. The team has to open inbound UDP "
+                          "on the server - both its own firewall and the panel of the hosting "
+                          "company. Ask them to run vlan42_check.py on the VPS.")
         self.log("Preparing virtual adapter...")
         self.tun = Tun(ensure_wintun(self.log), IFACE)
-        self.wg.tun = self.tun
         self.tun.configure(self.vip)
         self.log(f"Your virtual IP: {self.vip}")
         for name, fn in (("maint", self.maint_loop),
@@ -755,19 +766,21 @@ class VpsNode:
         else:
             self.log("Firewall: some rules could not be added - games may be blocked")
 
-    def on_notice(self, data):
-        """The server answers the address ping with one word. A refusal means the token
-        this session uses is gone, so the player has to sign in once more."""
-        if data == b"V42BAD":
-            self.log("The server rejected this session - sign out and sign in again.")
+    def _wait_relay(self, secs):
+        end = time.time() + secs
+        while time.time() < end and not self.udp_ok.is_set() and not self.udp_rejected:
+            time.sleep(0.1)
+        return self.udp_ok.is_set()
 
     def bind_loop(self):
-        """Ask the server now and then what this PC looks like from the outside, so the
-        other members of the room always have a current address to knock at."""
         token = bytes.fromhex(self.link.token)
         while self.running:
-            self.usend(b"V42BIND" + token)
-            time.sleep(15)
+            if not self.udp_ok.is_set() or time.time() - self.last_udp > 8:
+                try:
+                    self.sock.sendto(b"V42BIND" + token, (self.link.host, self.link.port))
+                except OSError:
+                    pass
+            time.sleep(1.0 if not self.udp_ok.is_set() else 4.0)
 
     def stop(self):
         self.running = False
@@ -777,7 +790,7 @@ class VpsNode:
         except Exception:
             pass
         try:
-            self.wg.stop()
+            self.sock.close()
         except Exception:
             pass
         try:
@@ -786,7 +799,10 @@ class VpsNode:
             pass
         for p in self.peers.values():
             p.clear()
-        self.peers = {}
+        self.peers, self.byip = {}, {}
+
+    last_udp = 0.0
+    _ping_t = 0.0
 
     # ---- room state (from server pushes through the App)
     def update_state(self, room):
@@ -808,59 +824,121 @@ class VpsNode:
                 p["rtt"], p["timed_out"], p["last"] = None, False, time.time()
             cur[m["id"]] = p
         self.peers = cur
+        self.byip = {p["vip"]: uid for uid, p in self.peers.items() if p.get("vip")}
         if self.vip is None:  # first state: find myself
             for m in room.get("members", []):
                 if m["id"] == self.uid:
                     self.vip = m.get("vip")
-        self.sync_tunnel()
 
-    def sync_tunnel(self):
-        """Hand the tunnel every other member: its virtual address, its WireGuard key and
-        the two addresses worth knocking at (its own network first, then the router's)."""
-        if not self.wg:
-            return
-        items = []
-        for m in self.room.get("members", []):
-            if m.get("id") == self.uid:
-                continue
-            net = m.get("net") or {}
+    # ---- UDP channel
+    def udp_loop(self):
+        while self.running:
+            self.hb["udp"] = time.time()
             try:
-                pub = bytes.fromhex(net.get("wg") or "")
-            except ValueError:
+                data, addr = self.sock.recvfrom(2048)
+            except socket.timeout:
                 continue
-            if len(pub) != 32 or not m.get("vip"):
+            except OSError:
+                if self.running:
+                    time.sleep(0.5)
                 continue
-            port = int(net.get("port") or 0)
-            eps = []
-            if net.get("lan") and port:
-                eps.append((net["lan"], port))
-            if net.get("wan") and net.get("wan_port"):
-                eps.append((net["wan"], int(net["wan_port"])))
-            items.append((m["id"], m["vip"], pub, eps))
-        self.wg.set_peers(items)
+            if data == b"V42OK":
+                if not self.udp_ok.is_set():
+                    self.udp_ok.set()
+                    self.log("UDP relay ready")
+                self.last_udp = time.time()
+                continue
+            if data == b"V42PONG" and self._ping_t:
+                self.srv_rtt = (time.time() - self._ping_t) * 1000
+                self._ping_t = 0.0
+                continue
+            if data == b"V42BAD":
+                self.udp_rejected = True
+                self.log("ERROR: the server rejected the UDP session - relogin needed")
+                continue
+            if len(data) < 13:
+                continue
+            kind = data[0:1]
+            if kind not in (b"D", b"P", b"R"):
+                continue
+            sender = struct.unpack("!I", data[1:5])[0]
+            p = self.peers.get(sender)
+            if p:
+                p["last"] = time.time()
+                if p.get("timed_out"):
+                    p["timed_out"] = False
+                    self.log(f"{p.get('name', '?')} is back (connection restored)")
+            if kind == b"P":  # ping: echo it straight back through the server
+                self.usend(self.dgram(1, sender, b"R" + struct.pack("!I", self.uid) + data[5:13]))
+                continue
+            if kind == b"R":
+                ts = struct.unpack("!d", data[5:13])[0]
+                rtt = (time.time() - ts) * 1000
+                if p and 0 <= rtt < 5000:
+                    prev = p.get("rtt")
+                    p["rtt"] = rtt if prev is None else prev * 0.7 + rtt * 0.3
+                    p["acks"] += 1
+                continue
+            # data packet: room-key AES-GCM over kind(1) + sender(4) + nonce(12) + ciphertext
+            if len(data) < 33:
+                continue
+            try:
+                pkt = self.aead.decrypt(data[5:17], data[17:], b"vd")
+            except Exception:
+                continue
+            self.rx += len(pkt)
+            self.tun.write(pkt)
 
-    # ---- status of the direct tunnel
     def maint_loop(self):
+        last_ping = 0.0
         while self.running:
             now = time.time()
             self.hb["maint"] = now
-            self.tx, self.rx = getattr(self.wg, "tx", 0), getattr(self.wg, "rx", 0)
+            alone = not any(p.get("online") for p in self.peers.values())
+            interval = 10.0 if alone else 2.0   # dormant room: far fewer keepalives
+            if now - last_ping >= interval:
+                last_ping = now
+                self._ping_t = time.time()      # my own latency, shown in the players list
+                self.usend(b"V42PING")
+                for uid, p in list(self.peers.items()):
+                    if not p.get("online"):
+                        continue
+                    self.usend(self.dgram(1, uid, b"P" + struct.pack("!I", self.uid) +
+                                          struct.pack("!d", time.time())))
+                    p["sent"] += 1
+                    if p["sent"] >= 15:
+                        loss = max(0.0, 100.0 * (1 - p["acks"] / p["sent"]))
+                        p["loss"] = p["loss"] * 0.5 + loss * 0.5
+                        p["sent"] = p["acks"] = 0
             for uid, p in list(self.peers.items()):
-                st = self.wg.stats(uid) if self.wg else None
-                if not st:
-                    continue
-                p["rtt"], p["loss"] = st["rtt"], st["loss"]
-                if p.get("online") and st["last_rx"] and now - st["last_rx"] > 20 \
-                        and not p.get("timed_out"):
+                if p.get("online") and now - p.get("last", 0) > 12 and not p.get("timed_out"):
                     p["timed_out"] = True
                     p["rtt"] = None
-                    why = f"timeout: no answer from {p.get('name', '?')} for {now - st['last_rx']:.0f}s"
+                    why = f"timeout: no answer from {p.get('name', '?')} for {now - p.get('last', 0):.0f}s"
                     self.log(f"{p.get('name', '?')}: {why}")
                     self.ev({"t": "peer_timeout", "user": uid, "name": p.get("name"), "reason": why})
-            time.sleep(0.5)
+            time.sleep(0.25)
+
+    def send_peer(self, uid, pkt):
+        if uid not in self.peers:
+            return
+        n = os.urandom(12)
+        payload = b"D" + struct.pack("!I", self.uid) + n + self.aead.encrypt(n, pkt, b"vd")
+        self.usend(self.dgram(1, uid, payload))
+        self.tx += len(pkt)
 
     def on_tun_packet(self, pkt):
-        self.wg.send_packet(pkt)
+        if len(pkt) < 20 or pkt[0] >> 4 != 4:
+            return
+        dst = socket.inet_ntoa(pkt[16:20])
+        uid = self.byip.get(dst)
+        if uid and uid in self.peers:
+            self.send_peer(uid, pkt)
+        elif dst == "255.255.255.255" or pkt[16] >= 224 or dst.endswith(".255.255"):
+            n = os.urandom(12)
+            payload = b"D" + struct.pack("!I", self.uid) + n + self.aead.encrypt(n, pkt, b"vd")
+            self.usend(self.dgram(0, 0, payload))
+            self.tx += len(pkt)
 
     def send_chat(self, text):
         if not self.link.alive:
@@ -868,19 +946,12 @@ class VpsNode:
         r = self.link.req("chat", text=text)
         return bool(r.get("ok"))
 
-    def best_rtt(self):
-        """The lowest round trip to another player: with a direct tunnel that is the
-        number that says how good this room is."""
-        vals = [p["rtt"] for p in self.peers.values() if p.get("rtt") is not None]
-        return min(vals) if vals else None
-
     def diag(self):
         now = time.time()
-        best = self.best_rtt()
         lines = [f"--- DIAGNOSTICS --- {time.strftime('%H:%M:%S')}",
                  f"Python {sys.version.split()[0]} | {platform.platform()}",
                  f"Link {'up' if self.link.alive else 'DOWN'}"
-                 f" | peer round trip {f'{best:.0f}ms' if best is not None else '?'}",
+                 f" | round trip {f'{self.srv_rtt:.0f}ms' if self.srv_rtt else '?'}",
                  f"Room {self.room.get('name')} #{self.rid} | virtual IP {self.vip}",
                  "Thread heartbeat (seconds ago): " + ", ".join(f"{k}={now - v:.0f}" for k, v in self.hb.items())
                  + f", tun={now - getattr(self.tun, 'last_loop', now):.0f}"]
@@ -5000,10 +5071,9 @@ class App(ctk.CTk):
                 # my own line: the round trip to the VPS is the number that matters
                 setw(dot, text_color=GREEN)
                 setw(info, text=self.peer_vip(n, pid) or n.vip or "")
-                mine_rtt = n.best_rtt()
-                if mine_rtt is not None:
-                    setw(ping, text=f"{mine_rtt:.0f} ms",
-                         text_color=GREEN if mine_rtt < 60 else YELLOW if mine_rtt < 120 else RED)
+                if n.srv_rtt:
+                    setw(ping, text=f"{n.srv_rtt:.0f} ms",
+                         text_color=GREEN if n.srv_rtt < 60 else YELLOW if n.srv_rtt < 120 else RED)
                 else:
                     setw(ping, text="...", text_color=YELLOW)
                 online += 1

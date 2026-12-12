@@ -88,9 +88,6 @@ class FakeNode:
     def my_role(self):
         return self.room["my_role"]
 
-    def best_rtt(self):
-        return self.srv_rtt or None
-
     def update_state(self, room):
         self.room = room
 

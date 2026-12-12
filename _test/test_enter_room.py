@@ -9,7 +9,7 @@ started *after* the code waited for the "V42OK" answer of the server, so that
 answer could never be seen. These checks run the real client classes against a
 real server; only the Wintun adapter and the netsh firewall calls are stubbed.
 """
-import json, os, shutil, socket, struct, subprocess, sys, tempfile, threading, time
+import json, os, shutil, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
@@ -147,8 +147,10 @@ def main():
             err = ex
         took = time.time() - started
         check("joining a room works (no more false UDP error)", err is None, repr(err))
-        check("the direct tunnel is open", node_a.wg is not None and node_a.wg.port > 0)
+        check("the relay answer is really read", node_a.udp_ok.is_set())
         check("start() did not burn the whole timeout", took < 12, f"{took:.1f}s")
+        check("the log says the relay is ready", any("UDP relay ready" in m for m in logs_a),
+              " | ".join(logs_a))
         check("virtual IP handed out", node_a.vip == "10.77.0.1", str(node_a.vip))
 
         # --- a second player: the game traffic must travel through the relay
@@ -165,44 +167,61 @@ def main():
         except Exception as ex:
             err = ex
         check("second player enters too", err is None, repr(err))
-        # each side reads the roster the server hands out, which now carries the tunnel
-        for n, l in ((node_a, a), (node_b, b)):
-            st = l.req("room_state", room=room["id"])
-            n.update_state(st["room"])
         check("peers visible on both sides", node_a.peers.get(node_b.uid) and node_b.peers.get(node_a.uid))
-        check("the server hands out the tunnel key",
-              bool(node_a.peers[node_b.uid].get("vip")) and bool(node_a.wg.peers.get(node_b.uid)))
-
-        # the real thing: one IP packet in, the same packet out of the other PC's adapter
-        end = time.time() + 10
-        while time.time() < end:
-            st = node_a.wg.stats(node_b.uid)
-            if st and st["up"]:
-                break
-            time.sleep(0.2)
-        check("the two PCs finished their handshake", bool(st and st["up"]), str(st))
-        head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 25, 0, 0, 64, 17, 0,
-                           bytes([10, 77, 0, 1]), bytes(int(x) for x in node_b.vip.split(".")))
-        pkt = head + b"hello"
-        node_a.on_tun_packet(pkt)
+        node_a.send_peer(node_b.uid, b"\x45hello through the vps")
         got = None
         for _ in range(40):
             if node_b.tun.packets:
                 got = node_b.tun.packets[0]
                 break
             time.sleep(0.25)
-        check("the game packet goes directly to the other player", got == pkt, str(got)[:80])
+        check("game traffic is relayed to the other player", got == b"\x45hello through the vps", str(got))
 
-        # a stale token is told so over UDP, instead of being taken for a blocked port
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(3)
-        s.sendto(b"V42BIND" + b"\x11" * 16, (HOST, PORT))
+        # --- a relay that never answers: loud, specific error instead of a silent stall
+        jc = join(c, a, room["code"], "roompw1")
+        check("third player joined", jc.get("ok"), str(jc))
+        node_c, _ = make_node(c, jc["room"])
+        node_c._wait_relay = lambda secs: False        # pretend UDP 4242 is blocked
         try:
-            answer = s.recvfrom(64)[0]
-        except socket.timeout:
-            answer = b""
-        s.close()
-        check("a token the server does not know is refused", answer == b"V42BAD", str(answer))
+            node_c.start()
+            msg = "no error raised"
+        except OSError as ex:
+            msg = str(ex)
+            node_c.stop()
+        check("the error names the relay", "relay" in msg and "UDP" in msg, msg)
+        # the address and port of the network are the team's, never a player's screen
+        check("and the error hides where the network lives",
+              HOST not in msg and str(PORT) not in msg, msg)
+        check("the error still points at the checker tool", "vlan42_check.py" in msg, msg)
+
+        # --- a refused session (stale token) must not look like a blocked port
+        node_d, _ = make_node(d, room)
+        node_d.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        node_d.sock.settimeout(0.5)
+        node_d.running = True
+        threading.Thread(target=node_d.udp_loop, daemon=True).start()
+        node_d.sock.sendto(b"V42BIND" + b"\x11" * 16, (HOST, PORT))
+        deadline = time.time() + 5
+        while time.time() < deadline and not node_d.udp_rejected:
+            time.sleep(0.1)
+        check("a UDP session the server refuses is recognised", node_d.udp_rejected)
+        node_d.running = False
+        node_d.sock.close()
+
+        # --- _wait_relay gives up when told, it does not hang
+        e_port = PORT + 700                       # a UDP port nobody listens on
+        node_e = vp.VpsNode(a, room, lambda m: None, lambda e: None)
+        node_e.link = type("L", (), {"host": HOST, "port": e_port, "token": "00" * 16,
+                                     "alive": True, "user": {"id": 1}})()
+        node_e.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        node_e.sock.settimeout(1)
+        node_e.running = True
+        t0 = time.time()
+        ok_relay = node_e._wait_relay(3)
+        node_e.running = False
+        node_e.sock.close()
+        check("a silent relay gives up in time", not ok_relay and time.time() - t0 < 6,
+              f"{time.time() - t0:.1f}s")
     finally:
         for n in nodes:
             n.running = False

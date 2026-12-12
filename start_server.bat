@@ -3,13 +3,11 @@ REM ============================================================
 REM  V.Lan.42 - VPS server starter
 REM  coded by Hossein & Erfan  -  https://github.com/mhbanaei
 REM
-REM  Put vlan42_server.py next to this file on your VPS and run this script.
-REM  This server holds ONLY the database and the management: accounts, rooms,
-REM  friends, who may use the program. Game traffic NEVER passes here - the
-REM  players talk to each other directly with WireGuard.
+REM  Put vlan42_server.py (and vlan42_check.py, if you have it) next
+REM  to this file on your VPS and run this script.
 REM  Ports used (both must be open on the VPS):
-REM     TCP 4242  (login, rooms, friends, chat)
-REM     UDP 4242  (one small answer that tells a player its outside address)
+REM     TCP 4242  (control channel: login, rooms, friends, chat)
+REM     UDP 4242  (game traffic relay)
 REM ============================================================
 cd /d "%~dp0"
 title V.Lan.42 Server
@@ -78,14 +76,20 @@ echo.
 echo ============================================================
 echo  V.Lan.42 server starting - keep this window OPEN.
 echo.
-echo  This server keeps the accounts and the rooms. The game itself
-echo  goes directly from PC to PC, so a slow VPS does not slow down
-echo  the game. Players sign in with a username and password only.
+echo  Players sign in with a username and password only. The address
+echo  they connect to comes from %SERVERADDR% ^(plus any extra lines in
+echo  vlan42_servers.txt^), which build_exe.bat bundles into the exe -
+echo  ship that file next to V.Lan.42.exe if you change it.
 echo  Ports: TCP 4242 + UDP 4242 must stay open - inside Windows
 echo  AND in the firewall/security panel of your hosting company.
-echo  UDP is the one people forget: without it two players cannot
-echo  find each other, so entering a room fails.
+echo  UDP is the one people forget: without it players can log in
+echo  and see the rooms, but entering a room fails.
 echo ============================================================
 echo.
+REM Check both channels a few seconds after start; the result window
+REM stays open so you can see it. Players can run the same file later.
+if exist vlan42_check.py (
+    start "V.Lan.42 self-check" /min cmd /c "timeout /t 6 >nul & python vlan42_check.py 127.0.0.1 & echo. & echo Copy this window to the team, then close it. & pause"
+)
 python vlan42_server.py
 pause

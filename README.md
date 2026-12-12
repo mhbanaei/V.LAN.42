@@ -3,13 +3,9 @@
 Play together over a virtual local network.
 
 V.Lan.42 gives a small group of players one shared **virtual LAN** (`10.77.0.0/16`) even
-though everybody sits at home. A game that only broadcasts on the local network finds the
-other players.
-
-**The game traffic never touches a server.** Every pair of players builds a direct
-WireGuard tunnel between their two PCs, so the ping is the shortest path between them.
-Your VPS holds only the database and the management: accounts, rooms, friends, and who
-may use the program.
+though everybody sits at home. Every packet travels through your own VPS, so a game that
+only broadcasts on the local network finds the other players, and the room lives as long
+as the server does - not as long as one person's laptop stays open.
 
 * ** coded by Hossein & Erfan **
 * https://github.com/mhbanaei
@@ -20,8 +16,8 @@ may use the program.
 
 | | who | what |
 |---|---|---|
-| `vlan42_server.py` | the management team, on the VPS | accounts and rooms only - started with `start_server.bat` |
-| `V.Lan.42.exe` / `vplan42.py` | the players | sign in with a username and a password, then talk to each other directly |
+| `vlan42_server.py` | the management team, on the VPS | started with `start_server.bat`, kept running |
+| `V.Lan.42.exe` / `vplan42.py` | the players | sign in with a username and a password, that is all |
 
 **Players never type a server address.** The address comes only from the team's
 `vlan42_servers.txt` (default `v42.ir`) and is bundled into the client build. The login
@@ -32,13 +28,14 @@ handed an address, it is a bug - report it.
 
 ## Running the server (the team)
 
-1. Put `vlan42_server.py` and `start_server.bat` in one folder on the VPS.
+1. Put `vlan42_server.py`, `start_server.bat` and (optional) `vlan42_check.py` in one
+   folder on the VPS.
 2. Run **`start_server.bat` as Administrator** once, so it can add the firewall rules.
 3. Keep the window open - that window *is* the server, and it answers the team's commands.
 
 The script installs `cryptography`, opens TCP/UDP 4242 in the Windows firewall, writes
 `vlan42_servers.txt` if it is missing, detects the public IP of the VPS and adds it to
-that file as a fallback, then starts the server.
+that file as a fallback, then starts the server and runs a self-check.
 
 To use another address: `start_server.bat your-domain-or-ip`.
 
@@ -50,10 +47,10 @@ the hosting company:
 | port | protocol | used for |
 |---|---|---|
 | 4242 | TCP | login, rooms, friends, chat (encrypted control channel) |
-| 4242 | UDP | one small answer: "this is the address your router shows me" |
+| 4242 | UDP | the game traffic relay |
 
 UDP is the one people forget. Without it players can log in and see the rooms, but
-entering a room fails, because two players behind their routers cannot find each other.
+entering a room fails.
 
 ### Files the server creates
 
@@ -78,7 +75,7 @@ that machine.
 status                  what is running right now
 users                   every account: made, last seen, its PC, its rooms, its data
 rooms                   every room: owner, members, who is in it now
-traffic                 data moved by players (old records only - the game no longer passes here)
+traffic                 bytes the relay moved, per player per day
 set admin <name>        let that account open the panel inside the app
 remove admin <name>     take that right back
 set limit <room> <n>    how many players a room may hold (2-64)
@@ -287,12 +284,6 @@ anything ending in `.log`. Look at
 `vlan42_servers.txt` before you commit it - it lists your real VPS addresses, and a public
 repository publishes them to the world. `v42.ir` alone is usually enough.
 
-`RTC/` is the copy that is safe to put on GitHub: the source (`vplan42.py`,
-`vlan42_server.py`, `vlan42_wg.py`), `start_server.bat`, the build files, the icon, the
-sound, the tests and this README. It holds no database, no key and no live config. When
-the code changes, copy the same files into `RTC/` again - the two copies must stay
-identical.
-
 ## Tests
 
 Everything runs headless against the real server or the real window - no mocks for the
@@ -302,9 +293,8 @@ protocol:
 python _test/test_rolling.py      # invite sealing, dice, join cooloff
 python _test/test_client.py       # protocol, throw-away server on 45242: rooms, invites, the
                                   # machine cap, changing a password, the management console
-python _test/test_enter_room.py   # joining, approval, roster, and one packet end to end
-python _test/test_wg.py           # the WireGuard tunnel itself: handshake, packet, replay, latency
-python _test/test_timeouts.py     # a silent peer is reported by the tunnel, not by the server
+python _test/test_enter_room.py   # joining, approval, roster
+python _test/test_timeouts.py     # UDP silence and the reason a peer dropped
 python _test/test_rooms_ui.py     # the landing room list
 python _test/test_friends_pm.py   # requests, private messages, instant updates
 python _test/test_ui_tabs.py      # the real window: tabs, cards, invites, panels, the tables
@@ -322,10 +312,6 @@ Run them one at a time - they share the config file and the test ports.
 ## Security notes
 
 * The control channel is X25519 → HKDF-SHA256 → AES-256-GCM. There is no TLS anywhere.
-* The tunnel between two players is the WireGuard protocol (`vlan42_wg.py`): X25519
-  handshake, ChaCha20-Poly1305, BLAKE2s, and the room key is the pre-shared key. A
-  handshake therefore completes only between two members of the same room, and the server
-  never receives a game packet.
 * Room passwords and account passwords are never stored in the clear.
 * `vlan42_server.json` holds the invite key - treat it like a secret.
 * **The VPS address never reaches a player.** `mask_net()` scrubs every host, IP and port

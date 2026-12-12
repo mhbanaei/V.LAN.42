@@ -172,10 +172,21 @@ class TClient:
         assert data == b"V42OK", data
         return s
 
-    def net(self, rid, sock, key):
-        """Publish where this player listens and the key its tunnel holds."""
-        return self.req("net", room=rid, port=sock.getsockname()[1], lan="127.0.0.1",
-                        wg=key.hex())
+    def dgram(self, rid, mode, target, payload):
+        h = b"V42D" + struct.pack("!I", rid) + bytes([mode]) + (struct.pack("!I", target) if mode else b"")
+        return h + payload
+
+    def relays_to(self, rid, src, dst, payload, wait=3.0):
+        """Send one broadcast from src, return what dst gets (None if the server dropped it)."""
+        src.sendto(self.dgram(rid, 0, 0, payload), (HOST, PORT))
+        old = dst.gettimeout()
+        dst.settimeout(wait)
+        try:
+            return dst.recvfrom(2048)[0]
+        except socket.timeout:
+            return None
+        finally:
+            dst.settimeout(old)
 
 
 
@@ -228,7 +239,7 @@ def main(srv):
     room = r["room"]
     check("owner role", room["my_role"] == "owner")
     check("owner vip 10.77.0.1", room["members"][0]["vip"] == "10.77.0.1")
-    code, pwd, rid = room["code"], room["pwd"], room["id"]
+    code, pwd, rid, key = room["code"], room["pwd"], room["id"], room["key"]
     check("the invite is a sealed code, not a link",
           "://" not in r["invite"] and r["invite"].count(".") >= 5
           and re.fullmatch(r"[A-Za-z0-9_-]{4}(\.[A-Za-z0-9_-]{1,4})+", r["invite"]) is not None,
@@ -262,6 +273,7 @@ def main(srv):
     check("alice activate", a.req("activate", room=rid).get("ok"))
     check("bob activate", b.req("activate", room=rid).get("ok"))
     ua, ub = a.udp(), b.udp()
+    aead = AESGCM(bytes.fromhex(key))
 
     # room_state push must mark both online
     st = None
@@ -273,45 +285,38 @@ def main(srv):
             break
     check("room_state push", st is not None)
 
-    # the direct tunnel: each player publishes its address and its WireGuard key
+    # data relay: alice broadcast -> bob receives and decrypts
+    pkt = bytes(range(20, 40))
+    n = os.urandom(12)
+    payload = b"D" + struct.pack("!I", a.user["id"]) + n + aead.encrypt(n, pkt, b"vd")
+    ua.sendto(a.dgram(rid, 0, 0, payload), (HOST, PORT))
+    got = None
+    for _ in range(3):
+        try:
+            d, _ = ub.recvfrom(2048)
+            got = d
+            break
+        except socket.timeout:
+            pass
+    ok = got is not None and got[0:1] == b"D"
+    if ok:
+        try:
+            ok = (aead.decrypt(got[5:17], got[17:], b"vd") == pkt
+                  and struct.unpack("!I", got[1:5])[0] == a.user["id"])
+        except Exception:
+            ok = False
+    check("UDP broadcast relay + decrypt", ok, repr(got)[:100])
+
+    # targeted ping bob->alice, alice echoes, bob measures rtt
     uid_a, uid_b = a.user["id"], b.user["id"]
-    ka, kb = os.urandom(32), os.urandom(32)
-    check("alice publishes her tunnel", a.net(rid, ua, ka).get("ok"))
-    check("bob publishes his tunnel", b.net(rid, ub, kb).get("ok"))
-    peers = {}
-    end = time.time() + 6
-    while time.time() < end:
-        p = b.drain_push("room_state", timeout=1)
-        if p:
-            mem = {m["id"]: m for m in p["room"]["members"]}
-            if (mem.get(uid_a) or {}).get("net"):
-                peers = mem
-                break
-    na = (peers.get(uid_a) or {}).get("net") or {}
-    check("each player learns the other's key", na.get("wg") == ka.hex(), str(na)[:100])
-    check("and the other's own network address",
-          na.get("lan") == "127.0.0.1" and na.get("port") == ua.getsockname()[1], str(na)[:100])
-    check("and the address its router shows",
-          na.get("wan") == "127.0.0.1" and na.get("wan_port"), str(na)[:100])
-
-    # no game packet may go through the server any more
-    ua.sendto(b"V42D" + struct.pack("!I", rid) + b"\x00" + os.urandom(64), (HOST, PORT))
-    ub.settimeout(1.5)
-    leaked = None
-    try:
-        leaked = ub.recvfrom(2048)[0]
-    except socket.timeout:
-        pass
-    check("no game packet passes the server", leaked is None, repr(leaked)[:60])
-
-    # a new socket means a new address, and the room is told about it
-    ua2 = a.udp()
-    check("a new address replaces the old one", a.net(rid, ua2, ka).get("ok"))
-    st = b.drain_push("room_state", timeout=6)
-    fresh = next((m for m in ((st or {}).get("room") or {}).get("members", [])
-                  if m["id"] == uid_a), {}).get("net") or {}
-    check("and the other player sees the new port",
-          fresh.get("port") == ua2.getsockname()[1], str(fresh)[:80])
+    t0 = time.time()
+    ub.sendto(b.dgram(rid, 1, uid_a, b"P" + struct.pack("!I", uid_b) + struct.pack("!d", t0)), (HOST, PORT))
+    d, _ = ua.recvfrom(2048)
+    check("targeted ping reaches alice", d[0:1] == b"P" and struct.unpack("!I", d[1:5])[0] == uid_b)
+    ua.sendto(a.dgram(rid, 1, uid_b, b"R" + struct.pack("!I", uid_a) + d[5:13]), (HOST, PORT))
+    d, _ = ub.recvfrom(2048)
+    rtt = (time.time() - struct.unpack("!d", d[5:13])[0]) * 1000
+    check("ping echo returns to bob", d[0:1] == b"R" and 0 <= rtt < 1000, f"{rtt:.1f}ms")
 
     # chat
     check("chat send", a.req("chat", text="hello bob").get("ok"))
@@ -506,16 +511,13 @@ def main(srv):
     check("bob receives invite push", inv is not None and inv.get("code") == code
           and bool(inv.get("token")))
 
-    # an address is only handed out to a member of that room
+    # dormancy: a room with one member online must not relay anything
     check("bob deactivates", b.req("deactivate").get("ok"))
-    outsider = TClient("nosy")
-    r = outsider.req("register", u="nosy", p="pw123")
-    outsider.token = r["token"]
-    r = outsider.req("net", room=rid, port=40123, lan="127.0.0.1", wg=os.urandom(32).hex())
-    check("a stranger gets no address", not r.get("ok"), str(r))
-    r = outsider.req("net", room=rid, port=40123, lan="127.0.0.1", wg="short")
-    check("and a broken key is refused", not r.get("ok"), str(r))
+    got = a.relays_to(rid, ua, ub, payload, wait=1.2)
+    check("dormant room relays nothing", got is None, repr(got)[:60])
     check("bob activates again", b.req("activate", room=rid).get("ok"))
+    got = a.relays_to(rid, ua, ub, payload)
+    check("relay works again with 2 online", got is not None and got[0:1] == b"D", repr(got)[:60])
 
     # owner removes the room -> ownership transfers, members keep talking
     r = a.req("remove_room", room=rid)
@@ -623,9 +625,17 @@ def main(srv):
     line = next((x for x in rooms if x["id"] == rid), {})
     check("the team reads the room list",
           r.get("ok") and line.get("owner") == "bob" and line.get("members") >= 2, str(line))
-    r = admin(a, "status")
-    check("the team sees who is signed in", r.get("ok") and "signed in now" in r.get("out", ""),
-          str(r)[:120])
+    a.relays_to(rid, ua, ub, payload)
+    traffic = []
+    end = time.time() + 10
+    while time.time() < end and not traffic:
+        traffic = admin(a, "traffic").get("rows") or []
+        if not traffic:
+            time.sleep(0.6)
+    check("the team reads the data each player moved",
+          bool(traffic) and all(t["day"] == time.strftime("%Y-%m-%d") and t["bytes"] > 0
+                                for t in traffic), str(traffic[:2]))
+    check("every line names a player", all(t.get("name") for t in traffic))
 
     r = admin(a, f"set limit {rid} 5")
     check("the team retunes a room from the console", r.get("ok"), str(r))
