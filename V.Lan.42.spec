@@ -3,9 +3,10 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('V.Lan.42.ico', '.'), ('text.mp3', '.'), ('vlan42_servers.txt', '.')]
 binaries = [('wintun.dll', '.')]
-hiddenimports = []
-tmp_ret = collect_all('customtkinter')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+hiddenimports = ['tkinter.filedialog', 'tkinter.simpledialog', 'tkinter.messagebox']
+for _pkg in ('customtkinter', 'cryptography', 'PIL'):
+    _r = collect_all(_pkg)
+    datas += _r[0]; binaries += _r[1]; hiddenimports += _r[2]
 
 
 a = Analysis(

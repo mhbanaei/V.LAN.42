@@ -9,7 +9,7 @@ REM       --onedir  = a folder (starts faster, fewer antivirus false alarms).
 set MODE=--onefile
 
 echo Installing required packages...
-pip install -q --upgrade pyinstaller customtkinter cryptography pillow
+python -m pip install -q --upgrade pyinstaller customtkinter cryptography pillow
 if errorlevel 1 (
     echo.
     echo ERROR: required packages could not be installed. Check your internet connection and run this again.
@@ -17,7 +17,7 @@ if errorlevel 1 (
     exit /b 1
 )
 echo Installing optional packages (each one is skipped if it fails)...
-pip install -q "qrcode[pil]" || echo   qrcode not installed - the QR button is disabled.
+python -m pip install -q "qrcode[pil]" || echo   qrcode not installed - the QR button is disabled.
 
 set ICON=
 set DATA=
@@ -55,7 +55,13 @@ if exist vlan42_servers.txt (
     echo       next to V.Lan.42.exe only when the VPS has another address.
 )
 
-pyinstaller --noconfirm --clean %MODE% --windowed --uac-admin --noupx --collect-all customtkinter %ICON% %DATA% %EXTRA% --name V.Lan.42 vplan42.py
+REM --collect-all makes sure cryptography and customtkinter ship every data file and
+REM hidden submodule they need, so the exe runs on a PC that has none of them installed.
+REM --hidden-import keeps the dynamically imported tkinter pieces (dialogs) in the build.
+pyinstaller --noconfirm --clean %MODE% --windowed --uac-admin --noupx ^
+  --collect-all customtkinter --collect-all cryptography --collect-all PIL ^
+  --hidden-import tkinter.filedialog --hidden-import tkinter.simpledialog --hidden-import tkinter.messagebox ^
+  %ICON% %DATA% %EXTRA% --name V.Lan.42 vplan42.py
 echo.
 if "%MODE%"=="--onefile" (
     echo Done: dist\V.Lan.42.exe  ^(send only this file to your friends^)

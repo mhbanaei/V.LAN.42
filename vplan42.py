@@ -37,7 +37,10 @@ try:
 except Exception:
     winmm = None
 
-APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
+if getattr(sys, "frozen", False):
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 # Keep the saved session where it can actually be written: next to the app when that
 # folder is writable, otherwise in the user's own app-data folder. A read-only install
 # folder (for example Program Files) must never silently break "remember me".
@@ -1570,6 +1573,7 @@ TR = {
     "Password changed OK": "رمز تغییر کرد ✓",
     "Your password was changed": "رمزت عوض شد",
     "Current password is wrong": "رمز فعلی درست نیست",
+    "This account is disabled": "این حساب غیرفعال است",
     "New password must be at least 6 characters":
         "رمز جدید باید حداقل ۶ کاراکتر باشه",
     "The new password is the same as the old one": "رمز جدید با قبلی یکی‌ه",
@@ -1583,6 +1587,11 @@ TR = {
     "{what}   ·   {n} rows": "{what}   ·   ردیف: {n}",
     "Make team": "تیم کردن",
     "Remove from team": "خارج کردن از تیم",
+    "Rename": "تغییر نام",
+    "Reset password": "بازنشانی رمز",
+    "A username is 1-32 characters": "نام کاربری باید ۱ تا ۳۲ کاراکتر باشه.",
+    "New password must be at least 6 characters": "رمز جدید باید حداقل ۶ کاراکتر باشه.",
+    "The two passwords do not match": "دو رمز با هم برابر نیستند.",
     "This is not the management console": "این کنسول مدیریت نیست",
     "Users": "کاربران",
     "Traffic": "ترافیک",
@@ -1602,6 +1611,23 @@ TR = {
     "Use a whole number from 2 to 64": "یک عدد صحیح بین ۲ تا ۶۴ بنویس.",
     "A room name is 1-32 characters": "نام اتاق باید ۱ تا ۳۲ کاراکتر باشه.",
     "Delete": "حذف",
+    "Sign out": "خروج اجباری",
+    "Reset PC": "ریست سیستم",
+    "Disable": "غیرفعال",
+    "Enable": "فعال",
+    "Clear data": "پاکسازی داده",
+    "Clear friends": "پاکسازی دوستان",
+    "Ban": "مسدود",
+    "Unban": "رفع مسدودی",
+    "Clear rooms": "پاکسازی اتاق‌ها",
+    "Reset token": "لغو remember me",
+    "Lock": "قفل",
+    "Unlock": "باز کردن قفل",
+    "Reset code": "ریست کد دعوت",
+    "Set owner": "تغییر مالک",
+    "Clear members": "پاکسازی اعضا",
+    "Clear bans": "پاکسازی مسدودی‌ها",
+    "Broadcast": "ارسال به همه",
     "Sure?": "مطمئنی؟",
     "Close chat": "بستن گفتگو",
     "(management)": "(مدیریت)",
@@ -3686,7 +3712,8 @@ class App(ctk.CTk):
                   ("created", "Made", 140)),
         "Traffic": (("name", "Name", 0), ("day", "Day", 140), ("bytes", "Data", 80)),
     }
-    CON_ACT = {"Users": (142,), "Rooms": (96, 92, 116), "Traffic": ()}
+    CON_ACT = {"Users": (120, 90, 118, 90, 80, 80, 84, 80, 80, 80, 80, 80),
+              "Rooms": (96, 92, 116, 80, 80, 80, 80, 80), "Traffic": ()}
 
     def admin(self, cmd):
         """One line to the server's management commands, over the same encrypted channel.
@@ -3716,6 +3743,7 @@ class App(ctk.CTk):
         self.con_find = self.entry(bar, "Search...")
         self.con_find.pack(side="left", fill="x", expand=True, padx=12)
         self.con_find.bind("<KeyRelease>", lambda e: self.console_draw())
+        self.btn(bar, "Broadcast", self.broadcast_msg, CARD2, LINE, h=34, width=100).pack(side="right", padx=(0, 6))
         self.btn(bar, "Refresh", self.console_load, CARD2, LINE, h=34, width=100).pack(side="right")
         self.con_head = ctk.CTkFrame(w, fg_color="transparent")
         self.con_head.pack(fill="x", padx=12, pady=(6, 0))
@@ -3876,8 +3904,45 @@ class App(ctk.CTk):
                 if self.con_view == "Users":
                     act = "Remove from team" if r.get("staff") else "Make team"
                     self.btn(row, act, lambda who=str(r.get("name")), on=not r.get("staff"):
-                             self.set_team(who, on), CARD2, LINE, h=26, width=130
+                             self.set_team(who, on), CARD2, LINE, h=26, width=120
                              ).grid(row=0, column=len(cols), padx=6, pady=4)
+                    self.btn(row, "Rename", lambda who=str(r.get("name")):
+                             self.rename_user(who), CARD2, LINE, h=26, width=90
+                             ).grid(row=0, column=len(cols) + 1, padx=6, pady=4)
+                    self.btn(row, "Reset password", lambda who=str(r.get("name")):
+                             self.reset_user_password(who), CARD2, LINE, h=26, width=118
+                             ).grid(row=0, column=len(cols) + 2, padx=6, pady=4)
+                    self.btn(row, "Delete", lambda who=str(r.get("name")):
+                             self.delete_user(who), "#c0392b", "#a93226", h=26, width=90
+                             ).grid(row=0, column=len(cols) + 3, padx=6, pady=4)
+                    self.btn(row, "Sign out", lambda who=str(r.get("name")):
+                             self.signout_user(who), CARD2, LINE, h=26, width=80
+                             ).grid(row=0, column=len(cols) + 4, padx=6, pady=4)
+                    self.btn(row, "Reset PC", lambda who=str(r.get("name")):
+                             self.reset_machine(who), CARD2, LINE, h=26, width=80
+                             ).grid(row=0, column=len(cols) + 5, padx=6, pady=4)
+                    disabled = bool(r.get("disabled"))
+                    self.btn(row, "Enable" if disabled else "Disable",
+                             lambda who=str(r.get("name")), on=disabled:
+                             self.toggle_user(who, on), CARD2, LINE, h=26, width=84
+                             ).grid(row=0, column=len(cols) + 6, padx=6, pady=4)
+                    self.btn(row, "Clear data", lambda who=str(r.get("name")):
+                             self.clear_traffic(who), CARD2, LINE, h=26, width=80
+                             ).grid(row=0, column=len(cols) + 7, padx=6, pady=4)
+                    self.btn(row, "Clear friends", lambda who=str(r.get("name")):
+                             self.clear_friends(who), CARD2, LINE, h=26, width=80
+                             ).grid(row=0, column=len(cols) + 8, padx=6, pady=4)
+                    banned = bool(r.get("banned"))
+                    self.btn(row, "Unban" if banned else "Ban",
+                             lambda who=str(r.get("name")), on=banned:
+                             self.toggle_ban(who, on), CARD2, LINE, h=26, width=80
+                             ).grid(row=0, column=len(cols) + 9, padx=6, pady=4)
+                    self.btn(row, "Clear rooms", lambda who=str(r.get("name")):
+                             self.clear_user_rooms(who), CARD2, LINE, h=26, width=84
+                             ).grid(row=0, column=len(cols) + 10, padx=6, pady=4)
+                    self.btn(row, "Reset token", lambda who=str(r.get("name")):
+                             self.reset_token(who), CARD2, LINE, h=26, width=84
+                             ).grid(row=0, column=len(cols) + 11, padx=6, pady=4)
                 else:
                     save = self.btn(row, "Save", None, ACC, ACC_H, h=26, width=84)
                     save.configure(command=lambda rid=r.get("id"), n=nm, e=lim:
@@ -3890,11 +3955,139 @@ class App(ctk.CTk):
                     self.btn(row, "Enter room", lambda rid=r.get("id"): self.enter_room_admin(rid),
                              CARD2, LINE, h=26, width=110).grid(row=0, column=len(cols) + 2,
                                                                 padx=(0, 6), pady=4)
+                    locked = bool(r.get("locked"))
+                    self.btn(row, "Unlock" if locked else "Lock",
+                             lambda rid=r.get("id"), on=locked: self.toggle_lock(rid, on),
+                             CARD2, LINE, h=26, width=80).grid(row=0, column=len(cols) + 3,
+                                                                padx=(0, 6), pady=4)
+                    self.btn(row, "Reset code", lambda rid=r.get("id"): self.reset_code(rid),
+                             CARD2, LINE, h=26, width=84).grid(row=0, column=len(cols) + 4,
+                                                               padx=(0, 6), pady=4)
+                    self.btn(row, "Set owner", lambda rid=r.get("id"): self.set_owner(rid),
+                             CARD2, LINE, h=26, width=84).grid(row=0, column=len(cols) + 5,
+                                                               padx=(0, 6), pady=4)
+                    self.btn(row, "Clear members", lambda rid=r.get("id"): self.clear_members(rid),
+                             CARD2, LINE, h=26, width=96).grid(row=0, column=len(cols) + 6,
+                                                               padx=(0, 6), pady=4)
+                    self.btn(row, "Clear bans", lambda rid=r.get("id"): self.clear_bans_room(rid),
+                             CARD2, LINE, h=26, width=84).grid(row=0, column=len(cols) + 7,
+                                                              padx=(0, 6), pady=4)
 
     def set_team(self, who, on):
         """Move one account in or out of the team. The server only ever listens when the
         stamp came from the key file, so this is a door only the team's own PC can open."""
         self.send_admin(("set admin " if on else "remove admin ") + who)
+
+    def rename_user(self, who):
+        """Give an account another name. The old password and everything else stay."""
+        from tkinter import simpledialog
+        new = simpledialog.askstring(f"{APP_NAME} - Rename", f"New name for {who}:", parent=self)
+        if new is None:
+            return
+        new = new.strip()
+        if not (1 <= len(new) <= 32):
+            return self.notify("Management", T("A username is 1-32 characters"))
+        self.send_admin(f"set username {who} {new}")
+
+    def reset_user_password(self, who):
+        """Set a new password for an account. The old one is never shown or asked for."""
+        from tkinter import simpledialog
+        newp = simpledialog.askstring(f"{APP_NAME} - Reset password",
+                                      f"New password for {who} (at least 6 characters):",
+                                      parent=self, show="*")
+        if newp is None:
+            return
+        if len(newp) < 6:
+            return self.notify("Management", T("New password must be at least 6 characters"))
+        again = simpledialog.askstring(f"{APP_NAME} - Reset password",
+                                      f"Type it again for {who}:", parent=self, show="*")
+        if again is None:
+            return
+        if again != newp:
+            return self.notify("Management", T("The two passwords do not match"))
+        self.send_admin(f"set password {who} {newp}")
+
+    def delete_user(self, who):
+        """Remove an account altogether. The button asks first."""
+        from tkinter import messagebox
+        if not messagebox.askyesno(f"{APP_NAME} - Delete account",
+                                   f"Delete the account '{who}' and everything it owns?", parent=self):
+            return
+        self.send_admin(f"remove user {who}")
+
+    def signout_user(self, who):
+        """Drop every session of an account. The account itself stays."""
+        self.send_admin(f"logout user {who}")
+
+    def reset_machine(self, who):
+        """Clear an account's PC binding so it can sign in from another machine."""
+        self.send_admin(f"reset machine {who}")
+
+    def toggle_user(self, who, disabled):
+        """Disable or re-enable an account's ability to sign in."""
+        self.send_admin(f"{'enable' if disabled else 'disable'} user {who}")
+
+    def clear_traffic(self, who):
+        """Delete an account's traffic history."""
+        self.send_admin(f"clear traffic {who}")
+
+    def clear_friends(self, who):
+        """Delete an account's friends list."""
+        self.send_admin(f"clear friends {who}")
+
+    def toggle_ban(self, who, banned):
+        """Ban or unban an account."""
+        self.send_admin(f"{'unban' if banned else 'ban'} user {who}")
+
+    def clear_user_rooms(self, who):
+        """Remove an account from every room."""
+        self.send_admin(f"clear rooms {who}")
+
+    def reset_token(self, who):
+        """Revoke an account's remember-me token."""
+        self.send_admin(f"reset token {who}")
+
+    def toggle_lock(self, rid, locked):
+        """Lock or unlock a room."""
+        self.send_admin(f"{'unlock' if locked else 'lock'} room {rid}")
+
+    def reset_code(self, rid):
+        """Give a room a new invite code."""
+        self.send_admin(f"reset code {rid}")
+
+    def set_owner(self, rid):
+        """Move a room to another owner."""
+        from tkinter import simpledialog
+        name = simpledialog.askstring(f"{APP_NAME} - Set owner", f"New owner for room {rid}:", parent=self)
+        if name is None:
+            return
+        name = name.strip()
+        if not name:
+            return
+        self.send_admin(f"set owner {rid} {name}")
+
+    def clear_members(self, rid):
+        """Remove every member of a room except its owner."""
+        from tkinter import messagebox
+        if not messagebox.askyesno(f"{APP_NAME} - Clear members",
+                                   f"Remove every member of room {rid} except its owner?", parent=self):
+            return
+        self.send_admin(f"clear members {rid}")
+
+    def clear_bans_room(self, rid):
+        """Delete every ban in a room."""
+        self.send_admin(f"clear bans {rid}")
+
+    def broadcast_msg(self):
+        """Send a short message to everyone signed in."""
+        from tkinter import simpledialog
+        text = simpledialog.askstring(f"{APP_NAME} - Broadcast", "Message to everyone:", parent=self)
+        if text is None:
+            return
+        text = text.strip()
+        if not text:
+            return
+        self.send_admin(f"broadcast {text}")
 
     def save_room(self, rid, name, limit):
         """A room's name and its ceiling, typed in the row and checked here and again there."""
@@ -3945,6 +4138,8 @@ class App(ctk.CTk):
     def console_answer(self, r):
         if not r.get("ok"):
             self.notify("Management", T(r.get("err") or "The server refused that."))
+        elif r.get("out"):
+            self.notify("Management", T(r.get("out")))
 
     def console_sort(self, key):
         if self.con_sort == key:

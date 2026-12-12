@@ -234,6 +234,19 @@ class DB:
                     self.cx.execute(f"ALTER TABLE users ADD COLUMN {column}")
                 except sqlite3.OperationalError:
                     pass                  # a database that already grew it
+            try:
+                self.cx.execute("ALTER TABLE users ADD COLUMN disabled INTEGER DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass                  # a database that already grew it
+            for column in ("banned INTEGER DEFAULT 0",):
+                try:
+                    self.cx.execute(f"ALTER TABLE users ADD COLUMN {column}")
+                except sqlite3.OperationalError:
+                    pass                  # a database that already grew it
+            try:
+                self.cx.execute("ALTER TABLE rooms ADD COLUMN locked INTEGER DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass                  # a database that already grew it
             self.cx.execute("CREATE INDEX IF NOT EXISTS users_machine ON users(machine)")
             self.cx.commit()
 
@@ -396,6 +409,20 @@ class Server:
         u = self.user_by_name((m.get("u") or "").strip())
         if not u or pw_hash(m.get("p") or "", u["salt"]) != u["pwhash"]:
             return {"t": "login", "ok": False, "err": "Wrong username or password"}
+        disabled = 0
+        try:
+            disabled = u["disabled"] if "disabled" in u.keys() else 0
+        except Exception:
+            disabled = 0
+        if disabled:
+            return {"t": "login", "ok": False, "err": "This account is disabled"}
+        banned = 0
+        try:
+            banned = u["banned"] if "banned" in u.keys() else 0
+        except Exception:
+            banned = 0
+        if banned:
+            return {"t": "login", "ok": False, "err": "This account is banned"}
         if not self.note_machine(u, m):
             return {"t": "login", "ok": False,
                     "err": f"This PC already has {MAX_ACCOUNTS_PER_MACHINE} accounts - "
@@ -607,6 +634,15 @@ class Server:
             self.mark_fail(uid, now)
             return {"t": "join_room", "ok": False, "err": "Wrong invite code or room password"}
         self.clear_fails(uid)
+        locked = 0
+        try:
+            locked = r["locked"] if "locked" in r.keys() else 0
+        except Exception:
+            locked = 0
+        if locked and not self.member_row(r["id"], uid):
+            uu = self.user_by_id(uid)
+            if not (uu and uu["username"].lower() in staff_users(self.cfg)):
+                return {"t": "join_room", "ok": False, "err": "This room is locked"}
         if self.is_banned(r["id"], uid):
             return {"t": "join_room", "ok": False, "err": "You are banned from this room"}
         if self.member_row(r["id"], uid):
@@ -802,19 +838,35 @@ class Server:
                            self.db.q("SELECT bytes FROM traffic WHERE user_id=?", (u["id"],)))
                 today = self.db.one("SELECT bytes FROM traffic WHERE user_id=? AND day=?",
                                     (u["id"], time.strftime("%Y-%m-%d")))
+                disabled = 0
+                try:
+                    disabled = u["disabled"] if "disabled" in u.keys() else 0
+                except Exception:
+                    disabled = 0
+                banned = 0
+                try:
+                    banned = u["banned"] if "banned" in u.keys() else 0
+                except Exception:
+                    banned = 0
                 out.append({"id": u["id"], "name": u["username"],
                             "created": u["created"], "last": u["last"] or u["created"],
                             "machine": (u["machine"] or "")[:12],
                             "staff": u["username"].lower() in staff_users(self.cfg),
                             "online": u["id"] in self.conns,
                             "rooms": len(mine), "room_ids": sorted(r["room_id"] for r in mine),
-                            "bytes": used, "today": int(today["bytes"]) if today else 0})
+                            "bytes": used, "today": int(today["bytes"]) if today else 0,
+                            "disabled": bool(disabled), "banned": bool(banned)})
         elif what == "rooms":
             for r in self.db.q("SELECT * FROM rooms ORDER BY id"):
                 mem = self.db.q("SELECT user_id, role FROM members WHERE room_id=?", (r["id"],))
                 owner = next((self.user_by_id(m["user_id"]) for m in mem if m["role"] == "owner"), None)
+                locked = 0
+                try:
+                    locked = r["locked"] if "locked" in r.keys() else 0
+                except Exception:
+                    locked = 0
                 out.append({"id": r["id"], "name": r["name"], "limit": r["member_limit"],
-                            "created": r["created"],
+                            "created": r["created"], "locked": bool(locked),
                             "owner": owner["username"] if owner else "?",
                             "members": len(mem),
                             "online": sum(1 for m in mem if m["user_id"] in self.conns)})
@@ -933,7 +985,8 @@ class Server:
         type at that keyboard owns the machine, and that is the whole credential. Only
         `enter room` needs a signed-in account, because it walks someone into a room."""
         words = (cmd or "").split()
-        pair = bool(words) and words[0].lower() in ("set", "remove", "enter")
+        pair = bool(words) and words[0].lower() in ("set", "remove", "enter", "disable", "enable",
+                                                  "logout", "reset", "clear", "ban", "unban", "lock", "unlock")
         verb = " ".join(words[:2]).lower() if pair else (words[0].lower() if words else "")
         arg = " ".join(words[2:] if pair else words[1:]).strip()
         if verb in ("help", "-h", "?"):
@@ -988,6 +1041,365 @@ class Server:
             if not self.db.one("SELECT id FROM rooms WHERE id=?", (rid,)):
                 return {"t": "admin", "ok": False, "err": f"No room with id {rid}"}
             return {"t": "admin", "ok": True, "out": self.admin_drop_room(rid)}
+        if verb == "set username" and arg:
+            bits = arg.split(None, 1)
+            if len(bits) != 2:
+                return {"t": "admin", "ok": False, "err": "Use: set username <old> <new>"}
+            old_name, new_name = bits[0].strip(), bits[1].strip()
+            u = self.user_by_name(old_name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {old_name}"}
+            if not (1 <= len(new_name) <= 32):
+                return {"t": "admin", "ok": False, "err": "A username is 1-32 characters"}
+            if self.user_by_name(new_name):
+                return {"t": "admin", "ok": False, "err": f"The name {new_name} is already taken"}
+            self.db.run("UPDATE users SET username=? WHERE id=?", (new_name, u["id"]))
+            # staff list is keyed by name, so move the vouch along
+            cfg = load_cfg()
+            got = {str(x).lower() for x in (cfg.get("staff") or [])}
+            if old_name.lower() in got:
+                got.discard(old_name.lower())
+                got.add(new_name.lower())
+                cfg["staff"] = sorted(got)
+                save_cfg(cfg)
+                self.cfg = cfg
+            # tell the account on the wire, if it is signed in
+            c2 = self.conns.get(u["id"])
+            if c2:
+                try:
+                    c2.push({"t": "renamed", "name": new_name})
+                except Exception:
+                    pass
+            log(f"user renamed: {old_name} -> {new_name}")
+            return {"t": "admin", "ok": True, "out": f"{old_name} is called {new_name} now"}
+        if verb == "set password" and arg:
+            tokens = arg.split()
+            if tokens and tokens[0].lower() == "room":
+                if len(tokens) < 3:
+                    return {"t": "admin", "ok": False,
+                            "err": "Use: set password room <room id> <new>"}
+                rid_str, newp = tokens[1], " ".join(tokens[2:])
+                if not rid_str.isdigit():
+                    return {"t": "admin", "ok": False, "err": "Use: set password room <room id> <new>"}
+                rid = int(rid_str)
+                room = self.db.one("SELECT * FROM rooms WHERE id=?", (rid,))
+                if not room:
+                    return {"t": "admin", "ok": False, "err": f"No room with id {rid}"}
+                if not (6 <= len(newp) <= 8):
+                    return {"t": "admin", "ok": False,
+                            "err": "Room password must be 6-8 characters"}
+                self.db.run("UPDATE rooms SET pwd=? WHERE id=?", (newp, rid))
+                self.push_state(rid)
+                log(f"room password reset by team: {rid}")
+                return {"t": "admin", "ok": True, "out": f"Room {rid} password reset"}
+            bits = arg.split(None, 1)
+            if len(bits) != 2:
+                return {"t": "admin", "ok": False, "err": "Use: set password <name> <new>"}
+            name, newp = bits[0].strip(), bits[1]
+            u = self.user_by_name(name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+            if len(newp) < 6:
+                return {"t": "admin", "ok": False, "err": "New password must be at least 6 characters"}
+            salt = secrets.token_hex(16)
+            token = secrets.token_hex(16)
+            self.db.run("UPDATE users SET salt=?, pwhash=?, token=? WHERE id=?",
+                        (salt, pw_hash(newp, salt), token, u["id"]))
+            # drop every session of that account
+            with self.lock:
+                others = [x for x in list(self.conns.values())
+                          if x.user and x.user["id"] == u["id"]]
+            for other in others:
+                try:
+                    other.supersede()
+                except Exception:
+                    pass
+            log(f"password reset by team: {name}")
+            return {"t": "admin", "ok": True, "out": f"Password reset for {name}"}
+        if verb == "remove user" and arg:
+            name = arg.strip()
+            u = self.user_by_name(name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+            uid = u["id"]
+            # rooms this account owns go with it, before its member rows go
+            owned = [r["room_id"] for r in self.db.q(
+                "SELECT room_id FROM members WHERE user_id=? AND role='owner'", (uid,))]
+            for rid in owned:
+                try:
+                    self.admin_drop_room(rid)
+                except Exception:
+                    pass
+            # drop sessions
+            with self.lock:
+                others = [x for x in list(self.conns.values()) if x.user and x.user["id"] == uid]
+            for other in others:
+                try:
+                    other.supersede()
+                except Exception:
+                    pass
+            self.udp_drop(uid)
+            for table in ("members", "bans", "jreq", "room_perms", "friends", "freq", "traffic"):
+                col = "user_id" if table not in ("friends", "freq") else None
+                if table == "friends":
+                    self.db.run("DELETE FROM friends WHERE a=? OR b=?", (uid, uid))
+                elif table == "freq":
+                    self.db.run("DELETE FROM freq WHERE from_id=? OR to_id=?", (uid, uid))
+                elif table == "traffic":
+                    self.db.run("DELETE FROM traffic WHERE user_id=?", (uid,))
+                elif table == "members":
+                    self.db.run("DELETE FROM members WHERE user_id=?", (uid,))
+                elif table == "bans":
+                    self.db.run("DELETE FROM bans WHERE user_id=? OR by_id=?", (uid, uid))
+                elif table == "jreq":
+                    self.db.run("DELETE FROM jreq WHERE user_id=?", (uid,))
+                elif table == "room_perms":
+                    pass
+            self.db.run("DELETE FROM users WHERE id=?", (uid,))
+            # remove staff vouch
+            cfg = load_cfg()
+            got = {str(x).lower() for x in (cfg.get("staff") or [])}
+            if name.lower() in got:
+                got.discard(name.lower())
+                cfg["staff"] = sorted(got)
+                save_cfg(cfg)
+                self.cfg = cfg
+            log(f"user removed by team: {name}")
+            return {"t": "admin", "ok": True, "out": f"Account {name} is gone"}
+
+        if verb == "logout user":
+            if not arg or arg.strip().lower() in ("all", "*"):
+                with self.lock:
+                    others = list(self.conns.values())
+                for other in others:
+                    try:
+                        other.supersede()
+                    except Exception:
+                        pass
+                log("all users signed out by team")
+                return {"t": "admin", "ok": True, "out": "Everyone is signed out"}
+            name = arg.strip()
+            u = self.user_by_name(name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+            uid = u["id"]
+            with self.lock:
+                others = [x for x in list(self.conns.values()) if x.user and x.user["id"] == uid]
+            for other in others:
+                try:
+                    other.supersede()
+                except Exception:
+                    pass
+            log(f"user signed out by team: {name}")
+            return {"t": "admin", "ok": True, "out": f"{name} is signed out"}
+        if verb in ("reset machine", "clear machine"):
+            if not arg or arg.strip().lower() in ("all", "*"):
+                self.db.run("UPDATE users SET machine=''")
+                log("all machines reset by team")
+                return {"t": "admin", "ok": True, "out": "All PC bindings are cleared"}
+            name = arg.strip()
+            u = self.user_by_name(name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+            self.db.run("UPDATE users SET machine='' WHERE id=?", (u["id"],))
+            log(f"machine reset by team: {name}")
+            return {"t": "admin", "ok": True, "out": f"{name}'s PC binding is cleared"}
+        if verb in ("disable user",) and arg:
+            name = arg.strip()
+            u = self.user_by_name(name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+            self.db.run("UPDATE users SET disabled=1 WHERE id=?", (u["id"],))
+            # drop sessions
+            with self.lock:
+                others = [x for x in list(self.conns.values()) if x.user and x.user["id"] == u["id"]]
+            for other in others:
+                try:
+                    other.supersede()
+                except Exception:
+                    pass
+            log(f"user disabled by team: {name}")
+            return {"t": "admin", "ok": True, "out": f"{name} is disabled"}
+        if verb in ("enable user",) and arg:
+            name = arg.strip()
+            u = self.user_by_name(name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+            self.db.run("UPDATE users SET disabled=0 WHERE id=?", (u["id"],))
+            log(f"user enabled by team: {name}")
+            return {"t": "admin", "ok": True, "out": f"{name} is enabled"}
+        if verb in ("clear traffic",):
+            if not arg or arg.strip().lower() in ("all", "*"):
+                self.db.run("DELETE FROM traffic")
+                log("all traffic cleared by team")
+                return {"t": "admin", "ok": True, "out": "All traffic is cleared"}
+            name = arg.strip()
+            u = self.user_by_name(name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+            self.db.run("DELETE FROM traffic WHERE user_id=?", (u["id"],))
+            log(f"traffic cleared by team: {name}")
+            return {"t": "admin", "ok": True, "out": f"{name}'s traffic is cleared"}
+        if verb in ("clear friends",):
+            if not arg or arg.strip().lower() in ("all", "*"):
+                self.db.run("DELETE FROM friends")
+                self.db.run("DELETE FROM freq")
+                log("all friends cleared by team")
+                return {"t": "admin", "ok": True, "out": "All friends are cleared"}
+            name = arg.strip()
+            u = self.user_by_name(name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+            uid = u["id"]
+            self.db.run("DELETE FROM friends WHERE a=? OR b=?", (uid, uid))
+            self.db.run("DELETE FROM freq WHERE from_id=? OR to_id=?", (uid, uid))
+            log(f"friends cleared by team: {name}")
+            return {"t": "admin", "ok": True, "out": f"{name}'s friends are cleared"}
+        if verb == "ban user":
+            if not arg:
+                return {"t": "admin", "ok": False, "err": "Use: ban user <name>"}
+            name = arg.strip()
+            u = self.user_by_name(name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+            self.db.run("UPDATE users SET banned=1, disabled=1 WHERE id=?", (u["id"],))
+            with self.lock:
+                others = [x for x in list(self.conns.values()) if x.user and x.user["id"] == u["id"]]
+            for other in others:
+                try:
+                    other.supersede()
+                except Exception:
+                    pass
+            log(f"user banned by team: {name}")
+            return {"t": "admin", "ok": True, "out": f"{name} is banned"}
+        if verb == "unban user":
+            if not arg:
+                return {"t": "admin", "ok": False, "err": "Use: unban user <name>"}
+            name = arg.strip()
+            u = self.user_by_name(name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+            self.db.run("UPDATE users SET banned=0 WHERE id=?", (u["id"],))
+            log(f"user unbanned by team: {name}")
+            return {"t": "admin", "ok": True, "out": f"{name} is unbanned"}
+        if verb == "reset token":
+            if not arg:
+                return {"t": "admin", "ok": False, "err": "Use: reset token <name>"}
+            name = arg.strip()
+            u = self.user_by_name(name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+            token = secrets.token_hex(16)
+            self.db.run("UPDATE users SET token=? WHERE id=?", (token, u["id"]))
+            with self.lock:
+                others = [x for x in list(self.conns.values()) if x.user and x.user["id"] == u["id"]]
+            for other in others:
+                try:
+                    other.supersede()
+                except Exception:
+                    pass
+            log(f"token reset by team: {name}")
+            return {"t": "admin", "ok": True, "out": f"{name}'s remember-me is revoked"}
+        if verb == "clear rooms":
+            if not arg:
+                return {"t": "admin", "ok": False, "err": "Use: clear rooms <name>"}
+            name = arg.strip()
+            u = self.user_by_name(name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+            uid = u["id"]
+            self.db.run("DELETE FROM members WHERE user_id=?", (uid,))
+            self.db.run("DELETE FROM jreq WHERE user_id=?", (uid,))
+            log(f"rooms cleared by team: {name}")
+            return {"t": "admin", "ok": True, "out": f"{name} is removed from all rooms"}
+        if verb == "clear members":
+            if not arg or not arg.strip().isdigit():
+                return {"t": "admin", "ok": False, "err": "Use: clear members <room id>"}
+            rid = int(arg.strip())
+            if not self.db.one("SELECT id FROM rooms WHERE id=?", (rid,)):
+                return {"t": "admin", "ok": False, "err": f"No room with id {rid}"}
+            self.db.run("DELETE FROM members WHERE room_id=? AND role!='owner'", (rid,))
+            self.db.run("DELETE FROM jreq WHERE room_id=?", (rid,))
+            self.push_state(rid)
+            log(f"members cleared by team: room {rid}")
+            return {"t": "admin", "ok": True, "out": f"Room {rid} members are cleared"}
+        if verb == "clear bans":
+            if not arg:
+                return {"t": "admin", "ok": False, "err": "Use: clear bans <room id or name>"}
+            a = arg.strip()
+            if a.isdigit():
+                rid = int(a)
+                if not self.db.one("SELECT id FROM rooms WHERE id=?", (rid,)):
+                    return {"t": "admin", "ok": False, "err": f"No room with id {rid}"}
+                self.db.run("DELETE FROM bans WHERE room_id=?", (rid,))
+                log(f"bans cleared by team: room {rid}")
+                return {"t": "admin", "ok": True, "out": f"Room {rid} bans are cleared"}
+            u = self.user_by_name(a)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {a}"}
+            uid = u["id"]
+            self.db.run("DELETE FROM bans WHERE user_id=? OR by_id=?", (uid, uid))
+            log(f"bans cleared by team: {a}")
+            return {"t": "admin", "ok": True, "out": f"{a}'s bans are cleared"}
+        if verb in ("lock room", "unlock room"):
+            if not arg or not arg.strip().isdigit():
+                return {"t": "admin", "ok": False, "err": "Use: lock room <room id> / unlock room <room id>"}
+            rid = int(arg.strip())
+            if not self.db.one("SELECT id FROM rooms WHERE id=?", (rid,)):
+                return {"t": "admin", "ok": False, "err": f"No room with id {rid}"}
+            val = 1 if verb == "lock room" else 0
+            self.db.run("UPDATE rooms SET locked=? WHERE id=?", (val, rid))
+            self.push_state(rid)
+            log(f"room {'locked' if val else 'unlocked'} by team: {rid}")
+            return {"t": "admin", "ok": True, "out": f"Room {rid} is {'locked' if val else 'unlocked'}"}
+        if verb == "reset code":
+            if not arg or not arg.strip().isdigit():
+                return {"t": "admin", "ok": False, "err": "Use: reset code <room id>"}
+            rid = int(arg.strip())
+            room = self.db.one("SELECT * FROM rooms WHERE id=?", (rid,))
+            if not room:
+                return {"t": "admin", "ok": False, "err": f"No room with id {rid}"}
+            code = secrets.token_hex(4)
+            self.db.run("UPDATE rooms SET code=? WHERE id=?", (code, rid))
+            self.push_state(rid)
+            log(f"room code reset by team: {rid}")
+            return {"t": "admin", "ok": True, "out": f"Room {rid} code is {code}"}
+        if verb == "set owner":
+            bits = arg.split()
+            if len(bits) != 2 or not bits[0].isdigit():
+                return {"t": "admin", "ok": False, "err": "Use: set owner <room id> <name>"}
+            rid = int(bits[0])
+            name = bits[1].strip()
+            room = self.db.one("SELECT * FROM rooms WHERE id=?", (rid,))
+            if not room:
+                return {"t": "admin", "ok": False, "err": f"No room with id {rid}"}
+            u = self.user_by_name(name)
+            if not u:
+                return {"t": "admin", "ok": False, "err": f"No user named {name}"}
+            self.db.run("UPDATE members SET role='member' WHERE room_id=? AND role='owner'", (rid,))
+            existing = self.db.one("SELECT * FROM members WHERE room_id=? AND user_id=?", (rid, u["id"]))
+            if not existing:
+                self.db.run("INSERT INTO members(room_id,user_id,role,perms,vip,joined) VALUES(?,?,?,?,?,?)",
+                            (rid, u["id"], "owner", "{}", "10.77.0.1", time.time()))
+            else:
+                self.db.run("UPDATE members SET role='owner' WHERE room_id=? AND user_id=?", (rid, u["id"]))
+            self.db.run("UPDATE rooms SET owner_id=? WHERE id=?", (u["id"], rid))
+            self.push_state(rid)
+            log(f"room owner changed by team: {rid} -> {name}")
+            return {"t": "admin", "ok": True, "out": f"Room {rid} is owned by {name} now"}
+        if verb == "broadcast":
+            text = arg.strip()
+            if not text:
+                return {"t": "admin", "ok": False, "err": "Use: broadcast <text>"}
+            with self.lock:
+                conns = list(self.conns.values())
+            for cc in conns:
+                try:
+                    cc.push({"t": "broadcast", "text": text, "from": "management"})
+                except Exception:
+                    pass
+            log(f"broadcast by team: {text[:60]}")
+            return {"t": "admin", "ok": True, "out": f"Broadcast sent to {len(conns)} clients"}
         if verb == "enter room":
             if not (c and c.user):
                 return {"t": "admin", "ok": False, "err": "Sign in as the team first"}
@@ -1744,6 +2156,27 @@ Type them into the window that is running the server, or next to it:
   set limit <room> <n>   how many players room <room> may hold (2-64)
   set room <room> <name> call room <room> something else
   remove room <room>     delete the room - nobody inherits it
+  set username <old> <new>  rename an account
+  set password <name> <new>  reset an account's password (old one is never shown)
+  remove user <name>     delete an account and everything it owns
+  logout user <name>     sign an account out of every session
+  reset machine <name>   clear an account's PC binding, so it can sign in from a new PC
+  disable user <name>    disable an account (it cannot sign in)
+  enable user <name>     enable a disabled account again
+  clear traffic <name>   delete an account's traffic history (or all)
+  clear friends <name>   delete an account's friends list (or all)
+  clear rooms <name>     remove an account from every room
+  clear members <room>   remove every member of a room except its owner
+  clear bans <room|name> delete bans of a room or by an account
+  ban user <name>        ban an account (it cannot sign in)
+  unban user <name>      lift a ban
+  reset token <name>     revoke an account's remember-me token
+  lock room <room>       lock a room (no new members)
+  unlock room <room>     unlock a room
+  reset code <room>      give a room a new invite code
+  set owner <room> <name>  make <name> the owner of <room>
+  set password room <room> <new>  reset a room's password
+  broadcast <text>       send a message to everyone signed in
   enter room <room>      step into a room as Management (needs a signed-in team account)
   help                   this list
 
