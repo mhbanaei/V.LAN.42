@@ -1823,7 +1823,12 @@ class Conn:
                 return None
         line, _, rest = buf.partition(b"\n")
         self._rest = rest
-        return json.loads(line.decode())
+        # scanners and broken clients send raw bytes here; treat them as a failed
+        # handshake instead of letting a decode error spill a traceback into the log
+        try:
+            return json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
 
     def recv_line(self):
         buf = getattr(self, "_rest", b"")
@@ -1852,8 +1857,12 @@ class Conn:
         line = self.recv_line()
         if not line:
             return None
-        d = base64.b64decode(line.strip())
-        return json.loads(self.aead.decrypt(d[:12], d[12:], b"vlan42-ctl"))
+        # a broken frame ends the session quietly instead of logging a traceback
+        try:
+            d = base64.b64decode(line.strip())
+            return json.loads(self.aead.decrypt(d[:12], d[12:], b"vlan42-ctl"))
+        except Exception:
+            return None
 
     # ---- lifecycle
     def login(self, user):

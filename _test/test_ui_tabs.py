@@ -829,10 +829,10 @@ def main():
           == [rows(app)[0].grid_columnconfigure(i)["minsize"] for i in range(len(head))],
           str([app.con_head.grid_columnconfigure(i)["minsize"] for i in range(len(head))]))
     check("and the header is packed above the rows, not after them",
-          app.con_head in app.cwin.pack_slaves()
-          and app.cwin.pack_slaves().index(app.con_head)
-          < app.cwin.pack_slaves().index(app.con_body._parent_frame),
-          str([type(k).__name__ for k in app.cwin.pack_slaves()]))
+          app.con_head in app.con_wrap.pack_slaves()
+          and app.con_wrap.pack_slaves().index(app.con_head)
+          < app.con_wrap.pack_slaves().index(app.con_body._parent_frame),
+          str([type(k).__name__ for k in app.con_wrap.pack_slaves()]))
     check("a team row is marked as team", "★" in labels(app.con_body))
     check("and an online one as online", "●" in labels(app.con_body))
     check("the volume is readable, not a byte count", "4.0KB" in labels(app.con_body),

@@ -1072,6 +1072,20 @@ class VpsLink:
 
             return {"t": t, "ok": False, "err": "The server did not answer (timeout)"}
 
+        finally:
+
+            with self.send_lock:
+
+                qs = self.waiters.get(t)
+
+                if qs and q in qs:
+
+                    qs.remove(q)
+
+                if qs == []:
+
+                    self.waiters.pop(t, None)
+
 
 
     # ---- lifecycle
@@ -1188,7 +1202,7 @@ class VpsLink:
 
         while self.alive:
 
-            time.sleep(20)
+            time.sleep(30)
 
             if not self.alive:
 
@@ -2182,11 +2196,11 @@ def already_running():
 
 # --------------------------------------------------------------------- UI
 
-BG, CARD, CARD2, LINE = "#0e1218", "#161c25", "#1d2531", "#2a3442"
+BG, CARD, CARD2, LINE = "#0b0f14", "#131a22", "#1b2430", "#2b3847"
 
 # a warm grass green: the dark ink on it keeps Persian button labels readable
 
-ACC, ACC_H, ACC_TXT = "#8bc34a", "#76ad3c", "#12200f"
+ACC, ACC_H, ACC_TXT = "#9ccc65", "#86b84f", "#10200c"
 
 BLUE = "#3498db"
 
@@ -3264,9 +3278,10 @@ TR = {
 
     "(management)": "(مدیریت)",
 
-    "Enter room": "ورود به اتاق",
-
+        "Enter room": "ورود به اتاق",
+    "The invite code is long by design. The room password stays short (up to 8 characters).": "کد دعوت به‌عمد بلند است. رمز اتاق کوتاه می‌ماند (حداکثر ۸ کاراکتر).",
 }
+
 
 # a segmented button hands back whatever it shows, so the handlers need the way home
 
@@ -4558,13 +4573,13 @@ class App(ctk.CTk):
 
         self.geometry("1000x680")
 
-        self.minsize(920, 620)
+        self.minsize(700, 480)
 
         self.configure(fg_color=BG)
 
         self.closing, self.last_log, self.empty_on = False, "", False
 
-        self.log_src = deque(maxlen=1500)   # every line in the words it was written in,
+        self.log_src = deque(maxlen=500)   # every line in the words it was written in,
 
                                             # so the log can be said again in the new language
 
@@ -4772,6 +4787,16 @@ class App(ctk.CTk):
 
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
+        # system tray state: the window hides to the tray on minimize
+        self._tray_thread = None
+        self._tray_hwnd = 0
+        self._tray_added = False
+        self._tray_restore = False
+        self._tray_exit = False
+        self._trayed = False
+        self.bind("<Unmap>", self._on_unmap)
+        self.after(500, self._tray_poll)
+
         if invite:
 
             tok = parse_invite(invite)
@@ -4834,6 +4859,10 @@ class App(ctk.CTk):
 
         fix_clipboard(e)
 
+        e.bind("<FocusIn>", lambda _e, w=e: w.configure(border_color=ACC))
+
+        e.bind("<FocusOut>", lambda _e, w=e: w.configure(border_color=LINE))
+
         return e
 
 
@@ -4846,7 +4875,7 @@ class App(ctk.CTk):
 
         opts = dict(height=h, fg_color=color, hover_color=hover, font=(FONT, 13, "bold"),
 
-                    corner_radius=10)
+                    corner_radius=11, cursor="hand2")
 
         opts.update(kw)          # a caller may want its own corner or font, and it wins
 
@@ -5918,6 +5947,9 @@ class App(ctk.CTk):
 
         self.b_inv.pack(fill="x")
 
+        Label(self.row_host, text=T("The invite code is long by design. The room password stays short (up to 8 characters)."),
+              font=(FONT, 10), text_color=MUTED, wraplength=360, justify="left").pack(fill="x", pady=(2, 0))
+
         self.row_mod = ctk.CTkFrame(act, fg_color="transparent")
 
         self.btn(self.row_mod, "Admin panel", self.show_admin, CARD2, LINE, h=36).pack(fill="x")
@@ -5930,7 +5962,7 @@ class App(ctk.CTk):
 
             side="left", expand=True, fill="x", padx=(0, 4))
 
-        self.btn(act, "Leave room", self.leave, "#c0392b", "#a93226", h=40).pack(fill="x")
+        self.btn(act, "Leave room", self.leave, "#c0392b", "#a93226", h=36).pack(fill="x")
 
 
 
@@ -6004,7 +6036,7 @@ class App(ctk.CTk):
 
         self.chat_in.pack(side="left", fill="x", expand=True)
 
-        self.btn(crow, "Send", self.send_chat, h=40, width=80).pack(side="left", padx=(8, 0))
+        self.btn(crow, "Send", self.send_chat, h=36, width=80).pack(side="left", padx=(8, 0))
 
 
 
@@ -6158,7 +6190,7 @@ class App(ctk.CTk):
 
         prow.pack(fill="x", pady=(10, 0))
 
-        self.b_pwd = self.btn(prow, "Change password", self.change_password, h=38, width=170)
+        self.b_pwd = self.btn(prow, "Change password", self.change_password, h=36, width=170)
 
         self.b_pwd.pack(side="left")
 
@@ -6182,7 +6214,7 @@ class App(ctk.CTk):
 
         trow.pack(fill="x")
 
-        self.b_console = self.btn(trow, "Open the console", self.show_console, ACC, ACC_H, h=38,
+        self.b_console = self.btn(trow, "Open the console", self.show_console, ACC, ACC_H, h=36,
 
                                   width=170)
 
@@ -7414,22 +7446,22 @@ class App(ctk.CTk):
 
     CON_COLS = {
 
-        "Users": (("name", "Name", 0), ("id", "ID", 46), ("last", "Last seen", 140),
+        "Users": (("name", "Name", 0), ("id", "ID", 40), ("last", "Last seen", 110),
 
-                  ("created", "Made", 140), ("machine", "PC", 120), ("rooms", "Rooms", 92),
+                  ("created", "Made", 110), ("machine", "PC", 90), ("rooms", "Rooms", 70),
 
-                  ("online", "Online", 46), ("bytes", "Data", 80), ("staff", "Team", 40)),
+                  ("online", "Online", 40), ("bytes", "Data", 60), ("staff", "Team", 36)),
 
-        "Rooms": (("id", "ID", 46), ("name", "Room", 0), ("owner", "Owner", 150),
+        "Rooms": (("id", "ID", 40), ("name", "Room", 0), ("owner", "Owner", 120),
 
-                  ("members", "Members", 70), ("online", "Online", 60), ("limit", "Limit", 74),
+                  ("members", "Members", 60), ("online", "Online", 50), ("limit", "Limit", 60),
 
-                  ("created", "Made", 140)),
+                  ("created", "Made", 110)),
 
         "Traffic": (("name", "Name", 0), ("day", "Day", 140), ("bytes", "Data", 80)),
 
         }
-    CON_ACT = {"Users": (), "Rooms": (96, 92, 116, 80, 80, 80, 80, 80), "Traffic": ()}
+    CON_ACT = {"Users": (), "Rooms": (), "Traffic": ()}
 
 
 
@@ -7471,6 +7503,11 @@ class App(ctk.CTk):
 
         w.geometry("1040x660")
 
+        try:
+            w.minsize(680, 440)
+        except Exception:
+            pass
+
         w.configure(fg_color=BG)
 
         try:
@@ -7509,13 +7546,18 @@ class App(ctk.CTk):
 
         self.btn(bar, "Refresh", self.console_load, CARD2, LINE, h=34, width=100).pack(side="right")
 
-        self.con_head = ctk.CTkFrame(w, fg_color="transparent")
+        # a horizontal scrollable wrapper keeps the table readable on narrow windows
+        self.con_wrap = ctk.CTkScrollableFrame(w, orientation="horizontal", fg_color="transparent")
 
-        self.con_head.pack(fill="x", padx=12, pady=(6, 0))
+        self.con_wrap.pack(fill="both", expand=True, padx=12, pady=(6, 6))
 
-        self.con_body = ctk.CTkScrollableFrame(w, fg_color="transparent")
+        self.con_head = ctk.CTkFrame(self.con_wrap, fg_color="transparent")
 
-        self.con_body.pack(fill="both", expand=True, padx=12, pady=(2, 6))
+        self.con_head.pack(fill="x", pady=(0, 2))
+
+        self.con_body = ctk.CTkScrollableFrame(self.con_wrap, fg_color="transparent")
+
+        self.con_body.pack(fill="both", expand=True)
 
         self.con_note = Label(w, text="", font=(FONT, 11), text_color=MUTED, anchor="w")
 
@@ -7681,6 +7723,17 @@ class App(ctk.CTk):
 
             return
 
+        # make sure the header frame exists again after a profile page destroyed it
+        if not getattr(self, "con_head", None) or not self.con_head.winfo_exists():
+            try:
+                self.con_head = ctk.CTkFrame(self.con_wrap, fg_color="transparent")
+            except Exception:
+                self.con_head = ctk.CTkFrame(self.cwin, fg_color="transparent")
+        try:
+            self.con_head.pack(fill="x", pady=(0, 2))
+        except Exception:
+            pass
+
         cols = self.CON_COLS[self.con_view]
 
         keys = [c[0] for c in cols]
@@ -7688,6 +7741,11 @@ class App(ctk.CTk):
         for c in self.con_head.winfo_children() + self.con_body.winfo_children():
 
             c.destroy()
+
+        try:
+            self.con_head.pack(fill="x", pady=(0, 2))
+        except Exception:
+            pass
 
         heads = []
 
@@ -7732,6 +7790,16 @@ class App(ctk.CTk):
         # room in a column of its own, or its words stop short of the values they name
 
         self.con_head.grid_columnconfigure(len(self.con_cols), minsize=self.con_gap, weight=0)
+
+        # keep the header and the rows the same width so the horizontal scrollbar works
+        try:
+            total = sum(self.con_cols) + self.con_gap
+            # the header must stay as wide as the rows so the columns line up
+            self.con_head.configure(width=total)
+            # the body keeps its own (narrower) width so profile pages fit the window;
+            # only the table rows push the horizontal scrollbar out when they need it
+        except Exception:
+            pass
 
 
 
@@ -7858,61 +7926,41 @@ class App(ctk.CTk):
                     pass
                 else:
 
-                    save = self.btn(row, "Save", None, ACC, ACC_H, h=26, width=84)
+                    # the actions sit on a line of their own, under the room's data, so a
+                    # narrow window no longer hides them off to the side
+                    act = ctk.CTkFrame(row, fg_color="transparent")
+                    act.grid(row=1, column=0, columnspan=len(cols), sticky="ew",
+                             padx=6, pady=(4, 4))
 
+                    save = self.btn(act, "Save", None, ACC, ACC_H, h=26, width=84)
                     save.configure(command=lambda rid=r.get("id"), n=nm, e=lim:
-
                                     self.save_room(rid, n.get() if n else "",
-
                                                    e.get() if e else ""))
+                    save.pack(side="left", padx=4)
 
-                    save.grid(row=0, column=len(cols), padx=(0, 6), pady=4)
-
-                    dele = self.btn(row, "Delete", None, "#c0392b", "#a93226", h=26, width=84)
-
+                    dele = self.btn(act, "Delete", None, "#c0392b", "#a93226", h=30, width=110)
                     dele.configure(command=lambda rid=r.get("id"), b=dele: self.drop_room(rid, b))
+                    dele.pack(side="left", padx=4)
 
-                    dele.grid(row=0, column=len(cols) + 1, padx=(0, 6), pady=4)
-
-                    self.btn(row, "Enter room", lambda rid=r.get("id"): self.enter_room_admin(rid),
-
-                             CARD2, LINE, h=26, width=110).grid(row=0, column=len(cols) + 2,
-
-                                                                padx=(0, 6), pady=4)
+                    self.btn(act, "Enter room", lambda rid=r.get("id"): self.enter_room_admin(rid),
+                             CARD2, LINE, h=30, width=110).pack(side="left", padx=4)
 
                     locked = bool(r.get("locked"))
-
-                    self.btn(row, "Unlock" if locked else "Lock",
-
+                    self.btn(act, "Unlock" if locked else "Lock",
                              lambda rid=r.get("id"), on=locked: self.toggle_lock(rid, on),
+                             CARD2, LINE, h=30, width=110).pack(side="left", padx=4)
 
-                             CARD2, LINE, h=26, width=80).grid(row=0, column=len(cols) + 3,
+                    self.btn(act, "Reset code", lambda rid=r.get("id"): self.reset_code(rid),
+                             CARD2, LINE, h=26, width=84).pack(side="left", padx=4)
 
-                                                                padx=(0, 6), pady=4)
+                    self.btn(act, "Set owner", lambda rid=r.get("id"): self.set_owner(rid),
+                             CARD2, LINE, h=26, width=84).pack(side="left", padx=4)
 
-                    self.btn(row, "Reset code", lambda rid=r.get("id"): self.reset_code(rid),
+                    self.btn(act, "Clear members", lambda rid=r.get("id"): self.clear_members(rid),
+                             CARD2, LINE, h=26, width=96).pack(side="left", padx=4)
 
-                             CARD2, LINE, h=26, width=84).grid(row=0, column=len(cols) + 4,
-
-                                                               padx=(0, 6), pady=4)
-
-                    self.btn(row, "Set owner", lambda rid=r.get("id"): self.set_owner(rid),
-
-                             CARD2, LINE, h=26, width=84).grid(row=0, column=len(cols) + 5,
-
-                                                               padx=(0, 6), pady=4)
-
-                    self.btn(row, "Clear members", lambda rid=r.get("id"): self.clear_members(rid),
-
-                             CARD2, LINE, h=26, width=96).grid(row=0, column=len(cols) + 6,
-
-                                                               padx=(0, 6), pady=4)
-
-                    self.btn(row, "Clear bans", lambda rid=r.get("id"): self.clear_bans_room(rid),
-
-                             CARD2, LINE, h=26, width=84).grid(row=0, column=len(cols) + 7,
-
-                                                              padx=(0, 6), pady=4)
+                    self.btn(act, "Clear bans", lambda rid=r.get("id"): self.clear_bans_room(rid),
+                             CARD2, LINE, h=26, width=84).pack(side="left", padx=4)
 
 
 
@@ -7951,12 +7999,20 @@ class App(ctk.CTk):
         staff = bool(row.get("staff"))
         disabled = bool(row.get("disabled"))
         banned = bool(row.get("banned"))
-        for c in self.con_head.winfo_children() + self.con_body.winfo_children():
+        _hc = self.con_head.winfo_children() if self.con_head else []
+        for c in _hc + self.con_body.winfo_children():
             c.destroy()
+        # remove the header frame entirely so the profile page does not inherit
+        # the table's wide minimum and scroll sideways
+        try:
+            self.con_head.destroy()
+        except Exception:
+            pass
+        self.con_head = None
         body = self.con_body
         top = ctk.CTkFrame(body, fg_color="transparent")
         top.pack(fill="x", pady=(0, 8))
-        self.btn(top, "Back", self.close_user_profile, CARD2, LINE, h=30, width=80).pack(side="left")
+        self.btn(top, "Back", self.close_user_profile, CARD2, LINE, h=30, width=120).pack(side="left")
         Label(top, text=who, font=(FONT, 16, "bold"), text_color=TXT).pack(side="left", padx=12)
         # info card
         info = ctk.CTkFrame(body, fg_color=CARD, corner_radius=10, border_width=1, border_color=LINE)
@@ -7976,30 +8032,34 @@ class App(ctk.CTk):
         act = ctk.CTkFrame(body, fg_color="transparent")
         act.pack(fill="x", pady=(0, 8))
         # team
-        self.btn(act, "Remove from team" if staff else "Make team",
+        _ab = []
+        _ab.append(self.btn(act, "Remove from team" if staff else "Make team",
                  lambda who=who, on=not staff: self.set_team(who, on),
-                 CARD2, LINE, h=30, width=120).pack(side="left", padx=4)
+                 CARD2, LINE, h=30, width=120))
         # sign out, reset pc, toggle, clear data/friends, ban, clear rooms, reset token
-        self.btn(act, "Sign out", lambda who=who: self.signout_user(who), CARD2, LINE, h=30, width=80).pack(side="left", padx=4)
-        self.btn(act, "Reset PC", lambda who=who: self.reset_machine(who), CARD2, LINE, h=30, width=80).pack(side="left", padx=4)
-        self.btn(act, "Enable" if disabled else "Disable",
-                 lambda who=who, on=disabled: self.toggle_user(who, on), CARD2, LINE, h=30, width=84).pack(side="left", padx=4)
-        self.btn(act, "Clear data", lambda who=who: self.clear_traffic(who), CARD2, LINE, h=30, width=80).pack(side="left", padx=4)
-        self.btn(act, "Clear friends", lambda who=who: self.clear_friends(who), CARD2, LINE, h=30, width=80).pack(side="left", padx=4)
-        self.btn(act, "Unban" if banned else "Ban",
-                 lambda who=who, on=banned: self.toggle_ban(who, on), CARD2, LINE, h=30, width=80).pack(side="left", padx=4)
-        self.btn(act, "Clear rooms", lambda who=who: self.clear_user_rooms(who), CARD2, LINE, h=30, width=84).pack(side="left", padx=4)
-        self.btn(act, "Reset token", lambda who=who: self.reset_token(who), CARD2, LINE, h=30, width=84).pack(side="left", padx=4)
-        delb = self.btn(act, "Delete", None, "#c0392b", "#a93226", h=30, width=80)
+        _ab.append(self.btn(act, "Sign out", lambda who=who: self.signout_user(who), CARD2, LINE, h=30, width=120))
+        _ab.append(self.btn(act, "Reset PC", lambda who=who: self.reset_machine(who), CARD2, LINE, h=30, width=120))
+        _ab.append(self.btn(act, "Enable" if disabled else "Disable",
+                 lambda who=who, on=disabled: self.toggle_user(who, on), CARD2, LINE, h=30, width=120))
+        _ab.append(self.btn(act, "Clear data", lambda who=who: self.clear_traffic(who), CARD2, LINE, h=30, width=120))
+        _ab.append(self.btn(act, "Clear friends", lambda who=who: self.clear_friends(who), CARD2, LINE, h=30, width=120))
+        _ab.append(self.btn(act, "Unban" if banned else "Ban",
+                 lambda who=who, on=banned: self.toggle_ban(who, on), CARD2, LINE, h=30, width=120))
+        _ab.append(self.btn(act, "Clear rooms", lambda who=who: self.clear_user_rooms(who), CARD2, LINE, h=30, width=120))
+        _ab.append(self.btn(act, "Reset token", lambda who=who: self.reset_token(who), CARD2, LINE, h=30, width=120))
+        delb = self.btn(act, "Delete", None, "#c0392b", "#a93226", h=30, width=120)
         delb.configure(command=lambda who=who, b=delb: self.drop_user(who, b))
-        delb.pack(side="left", padx=4)
+        _ab.append(delb)
+        # wrap the buttons so a narrow window does not clip them
+        for _i, _b in enumerate(_ab):
+            _b.grid(row=_i // 4, column=_i % 4, padx=4, pady=2, sticky="w")
         # rename inline
         ren = ctk.CTkFrame(body, fg_color="transparent")
         ren.pack(fill="x", pady=4)
         self.rn_entry = self.entry(ren, "New name")
         self.rn_entry.pack(side="left", fill="x", expand=True, padx=4)
         self.rn_entry.insert(0, who)
-        self.btn(ren, "Rename", lambda who=who: self.rename_user_inline(who), CARD2, LINE, h=30, width=80).pack(side="left", padx=4)
+        self.btn(ren, "Rename", lambda who=who: self.rename_user_inline(who), CARD2, LINE, h=30, width=120).pack(side="left", padx=4)
         # reset password inline
         pw = ctk.CTkFrame(body, fg_color="transparent")
         pw.pack(fill="x", pady=4)
@@ -8007,7 +8067,7 @@ class App(ctk.CTk):
         self.pw_entry.pack(side="left", fill="x", expand=True, padx=4)
         self.pw2_entry = self.entry(pw, "Type again", show="*")
         self.pw2_entry.pack(side="left", fill="x", expand=True, padx=4)
-        self.btn(pw, "Reset password", lambda who=who: self.reset_password_inline(who), CARD2, LINE, h=30, width=118).pack(side="left", padx=4)
+        self.btn(pw, "Reset password", lambda who=who: self.reset_password_inline(who), CARD2, LINE, h=30, width=120).pack(side="left", padx=4)
 
     def rename_user_inline(self, who):
         new = (getattr(self, "rn_entry", None).get() if getattr(self, "rn_entry", None) else "").strip()
@@ -8520,7 +8580,18 @@ class App(ctk.CTk):
 
         w.geometry("600x620")
 
+        try:
+            w.minsize(480, 380)
+        except Exception:
+            pass
+
         w.configure(fg_color=BG)
+        try:
+            w.transient(self)
+            w.lift()
+            w.focus_force()
+        except Exception:
+            pass
 
         self.brand(w, "Admin panel")
 
@@ -9062,7 +9133,7 @@ class App(ctk.CTk):
 
         self.fr_search.bind("<Return>", lambda e: self.do_search())
 
-        self.btn(sr, "Search", self.do_search, CARD2, LINE, h=40, width=76).pack(side="left", padx=(8, 0))
+        self.btn(sr, "Search", self.do_search, CARD2, LINE, h=36, width=76).pack(side="left", padx=(8, 0))
 
         self.fr_results = ctk.CTkFrame(li, fg_color="transparent", width=0, height=0)
 
@@ -9132,7 +9203,7 @@ class App(ctk.CTk):
 
         self.pm_in.pack(side="left", fill="x", expand=True)
 
-        self.btn(crow, "Send", self.send_pm, h=40, width=80).pack(side="left", padx=(8, 0))
+        self.btn(crow, "Send", self.send_pm, h=36, width=80).pack(side="left", padx=(8, 0))
 
 
 
@@ -9868,13 +9939,13 @@ class App(ctk.CTk):
 
                 try:
 
-                    idle = self.state() == "iconic"
+                    idle = self.state() == "iconic" or getattr(self, "_trayed", False) or self.state() == "withdrawn"
 
                 except Exception:
 
                     idle = False
 
-                self.after(2500 if idle else 1000, self.refresh)
+                self.after(4000 if idle else 1000, self.refresh)
 
 
 
@@ -10745,6 +10816,181 @@ class App(ctk.CTk):
 
     # ------------------------------------------------------------ close
 
+    def _on_unmap(self, event=None):
+        try:
+            if event is not None and getattr(event, "widget", None) is not self:
+                return
+            if self.state() == "iconic" and not self._trayed:
+                self._trayed = True
+                self.withdraw()
+                self._ensure_tray()
+        except Exception:
+            pass
+
+    def _ensure_tray(self):
+        if self._tray_thread is not None and self._tray_thread.is_alive():
+            return
+        self._tray_thread = threading.Thread(target=self._tray_thread_main, daemon=True)
+        self._tray_thread.start()
+
+    def _tray_poll(self):
+        try:
+            if self._tray_restore:
+                self._tray_restore = False
+                self.deiconify()
+                self.lift()
+                self.focus_force()
+                self._trayed = False
+            if self._tray_exit:
+                self._tray_exit = False
+                self.on_close()
+        except Exception:
+            pass
+        if not self.closing:
+            self.after(200 if getattr(self, "_trayed", False) else 1000, self._tray_poll)
+
+    def _tray_thread_main(self):
+        try:
+            user32 = ctypes.windll.user32
+            shell32 = ctypes.windll.shell32
+            kernel32 = ctypes.windll.kernel32
+
+            user32.CreatePopupMenu.restype = c_void_p
+            user32.AppendMenuW.argtypes = [c_void_p, c_uint32, ctypes.c_size_t, c_wchar_p]
+            user32.GetCursorPos.argtypes = [ctypes.c_void_p]
+            user32.SetForegroundWindow.argtypes = [c_void_p]
+            user32.TrackPopupMenu.argtypes = [c_void_p, c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int, c_void_p, c_void_p]
+            user32.DestroyMenu.argtypes = [c_void_p]
+            user32.DestroyWindow.argtypes = [c_void_p]
+            user32.PostQuitMessage.argtypes = [ctypes.c_int]
+            WM_DESTROY = 0x0002
+            WM_COMMAND = 0x0111
+            WM_QUIT = 0x0012
+            TRAY_CALLBACK = 0x0400 + 1
+            WM_LBUTTONDBLCLK = 0x0203
+            WM_RBUTTONUP = 0x0205
+            NIM_ADD = 0
+            NIM_DELETE = 2
+            NIF_MESSAGE = 0x00000001
+            NIF_ICON = 0x00000002
+            NIF_TIP = 0x00000004
+            ID_OPEN = 1001
+            ID_EXIT = 1002
+
+            class POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+            class MSG(ctypes.Structure):
+                _fields_ = [("hwnd", c_void_p), ("message", c_uint32),
+                            ("wParam", ctypes.c_size_t), ("lParam", ctypes.c_ssize_t),
+                            ("time", c_uint32), ("pt", ctypes.c_long * 2)]
+            class NOTIFYICONDATAW(ctypes.Structure):
+                _fields_ = [("cbSize", c_uint32), ("hWnd", c_void_p), ("uID", c_uint32),
+                            ("uFlags", c_uint32), ("uCallbackMessage", c_uint32),
+                            ("hIcon", c_void_p), ("szTip", ctypes.c_wchar * 128)]
+            class WNDCLASSW(ctypes.Structure):
+                _fields_ = [("style", c_uint32), ("lpfnWndProc", ctypes.c_void_p),
+                            ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+                            ("hInstance", c_void_p), ("hIcon", c_void_p),
+                            ("hCursor", c_void_p), ("hbrBackground", c_void_p),
+                            ("lpszMenuName", c_wchar_p), ("lpszClassName", c_wchar_p)]
+
+            WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p, c_uint32,
+                                        ctypes.c_size_t, ctypes.c_ssize_t)
+
+            def wndproc(hwnd, msg, wparam, lparam):
+                if msg == TRAY_CALLBACK:
+                    if lparam == WM_LBUTTONDBLCLK:
+                        self._tray_restore = True
+                    elif lparam == WM_RBUTTONUP:
+                        hmenu = user32.CreatePopupMenu()
+                        user32.AppendMenuW(hmenu, 0, ID_OPEN, "Open")
+                        user32.AppendMenuW(hmenu, 0, ID_EXIT, "Exit")
+                        pt = POINT()
+                        user32.GetCursorPos(ctypes.byref(pt))
+                        user32.SetForegroundWindow(hwnd)
+                        user32.TrackPopupMenu(hmenu, 0, pt.x, pt.y, 0, hwnd, None)
+                        user32.DestroyMenu(hmenu)
+                    return 0
+                if msg == WM_COMMAND:
+                    cmd = wparam & 0xFFFF
+                    if cmd == ID_OPEN:
+                        self._tray_restore = True
+                    elif cmd == ID_EXIT:
+                        self._tray_exit = True
+                        user32.PostQuitMessage(0)
+                    return 0
+                if msg == WM_DESTROY:
+                    user32.PostQuitMessage(0)
+                    return 0
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            wndproc_cb = WNDPROC(wndproc)
+            kernel32.GetModuleHandleW.restype = c_void_p
+            kernel32.GetModuleHandleW.argtypes = [c_wchar_p]
+            hinst = kernel32.GetModuleHandleW(None)
+            class_name = "Vlan42TrayMsgWindow"
+            wc = WNDCLASSW()
+            wc.lpfnWndProc = ctypes.cast(wndproc_cb, ctypes.c_void_p).value
+            wc.hInstance = hinst
+            wc.lpszClassName = class_name
+            user32.RegisterClassW.restype = ctypes.c_uint32
+            user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+            user32.RegisterClassW(ctypes.byref(wc))
+            user32.CreateWindowExW.restype = c_void_p
+            user32.CreateWindowExW.argtypes = [c_uint32, c_wchar_p, c_wchar_p, c_uint32,
+                                             ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                             ctypes.c_int, c_void_p, c_void_p, c_void_p,
+                                             c_void_p]
+            user32.DefWindowProcW.restype = ctypes.c_ssize_t
+            user32.DefWindowProcW.argtypes = [c_void_p, c_uint32, ctypes.c_size_t, ctypes.c_ssize_t]
+            hwnd = user32.CreateWindowExW(0, class_name, "Vlan42Tray", 0,
+                                          0, 0, 0, 0, ctypes.c_void_p(-3), None, hinst, None)
+            self._tray_hwnd = hwnd
+            self._tray_wndproc = wndproc_cb
+
+            hicon = 0
+            try:
+                if getattr(self, "ico_file", None) and os.path.exists(self.ico_file):
+                    user32.LoadImageW.restype = c_void_p
+                    user32.LoadImageW.argtypes = [c_void_p, c_wchar_p, c_uint32, ctypes.c_int, ctypes.c_int, c_uint32]
+                    hicon = user32.LoadImageW(None, self.ico_file, 1, 0, 0,
+                                             0x00000010 | 0x00000020)
+            except Exception:
+                hicon = 0
+
+            nid = NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+            nid.hWnd = hwnd
+            nid.uID = 1
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+            nid.uCallbackMessage = TRAY_CALLBACK
+            nid.hIcon = hicon
+            nid.szTip = "V LAN 42"
+            shell32.Shell_NotifyIconW.restype = ctypes.c_int
+            shell32.Shell_NotifyIconW.argtypes = [c_uint32, ctypes.POINTER(NOTIFYICONDATAW)]
+            shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+            self._tray_added = True
+
+            msg = MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+
+            # cleanup
+            try:
+                shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+            except Exception:
+                pass
+            try:
+                user32.DestroyWindow(hwnd)
+            except Exception:
+                pass
+            self._tray_added = False
+            self._tray_hwnd = 0
+            self._tray_thread = None
+        except Exception:
+            self._tray_thread = None
+
     def on_close(self):
 
         self.closing = True
@@ -10758,6 +11004,15 @@ class App(ctk.CTk):
             pass
 
         self.withdraw()
+
+        # stop the tray icon message loop if it is running
+        try:
+            if getattr(self, "_tray_hwnd", 0):
+                ctypes.windll.user32.PostMessageW.restype = ctypes.c_int
+                ctypes.windll.user32.PostMessageW.argtypes = [c_void_p, c_uint32, ctypes.c_size_t, ctypes.c_ssize_t]
+                ctypes.windll.user32.PostMessageW(self._tray_hwnd, 0x0012, 0, 0)
+        except Exception:
+            pass
 
         node, self.node = self.node, None
 
