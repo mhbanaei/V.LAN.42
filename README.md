@@ -1,340 +1,232 @@
-# V.Lan.42
+# VLan
 
-Play together over a virtual local network.
+Create a real virtual LAN with your friends over the internet - without a VPS,
+backend or central account server.
 
-V.Lan.42 gives a small group of players one shared **virtual LAN** (`10.77.0.0/16`) even
-though everybody sits at home. Every packet travels through your own VPS, so a game that
-only broadcasts on the local network finds the other players, and the room lives as long
-as the server does - not as long as one person's laptop stays open.
+One player creates the room and becomes the **Host**. The host runs the room
+inside its own Windows PC: membership, virtual IP allocation (`10.42.0.x/24`),
+Wintun adapter and packet forwarding all happen on the host. Every other player
+joins with the invitation code and connects directly to the host over an
+encrypted UDP tunnel.
 
-* ** coded by Hossein & Erfan **
+* **coded by Hossein & Erfan**
 * https://github.com/mhbanaei
 
 ---
 
-## Who runs what
+## How it works
 
-| | who | what |
-|---|---|---|
-| `vlan42_server.py` | the management team, on the VPS | started with `start_server.bat`, kept running |
-| `V.Lan.42.exe` / `vplan42.py` | the players | sign in with a username and a password, that is all |
+```
+Client A  <--- encrypted UDP --->  HOST (room server + Wintun)  <--- encrypted UDP --->  Client B
+                                        |
+                                    game on host
+```
 
-**Players never type a server address.** The address comes only from the team's
-`vlan42_servers.txt` (default `v42.ir`) and is bundled into the client build. The login
-and register forms ask for a username and a password and nothing else. If a player is
-handed an address, it is a bug - report it.
+* **Host** - creates room ID, room key and invitation code, assigns each member
+  a unique virtual IP, forwards unicast packets only to the target device,
+  forwards broadcast/multicast to every member, and gives its own game access to
+  the virtual LAN.
+* **Clients** - connect directly to the host, receive a virtual IP, and send all
+  virtual LAN packets through the host.
+* **No server** - the host answers room-code discovery requests on the local
+  network and shares the encrypted room details directly. There is no global
+  room list and no VPS relay.
+* **Encryption** - every control and data packet uses AES-GCM with the room key.
+* **NAT traversal** - the host uses STUN (only for address discovery) on the
+  room UDP socket to learn its public IP:port. The public endpoint is placed in
+  the invitation code. Game traffic never touches the STUN server.
+* **Virtual adapter** - Wintun creates a layer-3 adapter. Windows routes the
+  `10.42.0.0/24` subnet through it, so LAN discovery and multiplayer games work
+  normally. Packet forwarding is IPv4-based, which is what Wintun supports.
+
+### Limits to know
+
+* The 5-letter room code works on the same local network (UDP broadcast
+  discovery) and across the internet. While a room is open, the host publishes
+  its room details (public endpoint found with STUN, room key, room name) every
+  30 seconds under a hashed topic on the public `ntfy.sh` service; the joining
+  PC reads that record after local discovery gets no answer. The long `V42-...`
+  invite (still accepted by the Join field) also carries the same details
+  directly. Anyone who knows the 5-letter code can read the room record, so
+  treat the code as the room secret. If the host's network blocks inbound UDP
+  or uses symmetric NAT, forward UDP port `42420` on the host router.
+* **Automatic connection engine** - the host and every client use public MQTT
+  brokers (TCP 1883) for encrypted presence messages and port prediction, like
+  P2P LAN. The host tries to open its UDP port with UPnP, NAT-PMP or PCP, and
+  sends hole-punch packets to every waiting client (including a predicted port
+  range when symmetric NAT is detected).
+* When UDP cannot get through on both sides (CGNAT or symmetric NAT), the
+  connection falls back to the encrypted MQTT relay automatically. It is slower
+  than a direct UDP link, but it works behind any NAT that allows outbound TCP
+  port 1883.
+* Cone NATs work with STUN discovery. Symmetric NAT or a firewall that blocks
+  inbound UDP needs one UDP port forwarded on the host's router.
+* The host machine carries all traffic between clients. Its upload bandwidth and
+  CPU grow with the number of players and traffic.
+* **TURN relay fallback** - when both hosts are behind restrictive NATs (e.g.
+  CGNAT, symmetric NAT, TCI/Irancell in Iran), direct UDP hole punching may
+  fail. The app can fall back to a TURN relay (RFC 8656): a relay server that
+  shuttles sealed AES-GCM packets between peers. A local ``turn.json`` file
+  (``%APPDATA%/V LAN 42/turn.json`` or next to the exe) must contain a
+  reachable relay server, username, and password. If the file is absent the relay
+  stays off and the app keeps working as before (P2P only). The TURN engine is
+  pure‑Python, bundles into the exe, and never hardcodes public servers or
+  permanent credentials. See the [TURN setup section](#turn-relay-setup) below.
 
 ---
 
-## Running the server (the team)
+## Using the app
 
-1. Put `vlan42_server.py`, `start_server.bat` and (optional) `vlan42_check.py` in one
-   folder on the VPS.
-2. Run **`start_server.bat` as Administrator** once, so it can add the firewall rules.
-3. Keep the window open - that window *is* the server, and it answers the team's commands.
+The interface is in English and has three screens: Home, Room Setup and
+Active Room.
 
-The script installs `cryptography`, opens TCP/UDP 4242 in the Windows firewall, writes
-`vlan42_servers.txt` if it is missing, detects the public IP of the VPS and adds it to
-that file as a fallback, then starts the server and runs a self-check.
+1. Run `VLan.exe` as Administrator (needed for the Wintun adapter and
+   firewall rules).
+2. **Home** - type your username (saved locally), then pick **Create Room** or
+   **Join Room**.
+3. **Room Setup** - on the **CREATE ROOM** tab, set a Room Name, an optional
+   Room Password and the **Enable Broadcast Discovery (UDP)** switch, then click
+   **Create & Host Room**. The room starts, the virtual IP `10.42.0.1` is
+   assigned to the host, and a 5-letter room code appears.
+4. **Join Existing Room** - type the 5-letter code (or paste the long `V42-...`
+   invite) and click **Join Room**. The app finds the host automatically on the
+   local network when broadcast discovery is enabled. No server address or
+   network configuration is needed.
+5. Every player receives a virtual IP (`10.42.0.2`, `.3`, ...). Open a LAN game
+   and it sees the other players on the virtual LAN.
+6. **Active Room** - shows the room title, room ID with Copy, subnet, four stat
+   cards (Virtual Network, Host IP, MTU, Encryption), the players table
+   (virtual IP, ping, status, Kick), the Network Topology view, diagnostics,
+   the event log and the bottom button Stop Hosting / Leave Room (Leave Room
+   for clients). Click any virtual IP in the players table to copy it.
+7. Minimize or close the window to hide the app in the Windows tray. The room
+   stays online. Click the tray icon to open the window again, or use the tray
+   menu **Exit Application** to close the room and quit. Only one copy of the
+   app can run; starting it again brings the open window back from the tray.
+8. The third icon on the left sidebar (**▤**) opens the **Activity Log** page.
+   It shows lookup, publish, hole-punch and join steps. Click **Copy Log** and
+   send the text to debug a connection problem.
 
-To use another address: `start_server.bat your-domain-or-ip`.
+When the host closes the app or the room, all clients are told the room is
+closed. Clients can reconnect with the same identity token and get their old
+virtual IP back while the host still remembers them (two minutes after a
+timeout).
 
-### Ports
+---
 
-Both directions must be open **twice** - inside Windows *and* in the security panel of
-the hosting company:
+## Files
 
-| port | protocol | used for |
-|---|---|---|
-| 4242 | TCP | login, rooms, friends, chat (encrypted control channel) |
-| 4242 | UDP | the game traffic relay |
-
-UDP is the one people forget. Without it players can log in and see the rooms, but
-entering a room fails.
-
-### Files the server creates
-
-| file | what it is |
+| file | role |
 |---|---|
-| `vlan42_server.json` | ports, `udp_timeout`, the `invite_key` that mints invite codes and the `staff` list |
-| `vlan42_data/db.sqlite` | accounts, rooms, friends, messages, per-day traffic |
-| `vlan42_servers.txt` | the addresses clients try, in order - the team's file, not the players' |
-| `vlan42_staff.key` | 32 random bytes written the first time the server runs - the management door |
+| `vlan42_core.py` | host room, client, UDP tunnel, IP allocation, forwarding, STUN, MQTT signaling/relay, Wintun, firewall |
+| `vlan42_sig.py` | MQTT presence + relay channel, UPnP / NAT-PMP / PCP port mapping |
+| `vlan42_app.py` | Home, Room Setup and Active Room UI (English), player list, topology, diagnostics, logs |
+| `wintun.dll` | virtual network adapter driver (bundled in the exe) |
+| `VLan.spec`, `build_exe.bat` | one-file exe build |
+| `_test/test_hostlan.py` | automated host-based networking tests |
 
-`vlan42_server.json`, `vlan42_staff.key` and `vlan42_data/` hold live data, the invite key
-and the way into the management console. **Do not commit them, and do not copy the key file
-to a player's machine** - it is what makes the team the team.
-
-### The management console
-
-**Type them into the window that is running the server** - the one `start_server.bat`
-opened. `python vlan42_server.py <words>` next to it works too, from any other window on
-that machine.
+### Tests
 
 ```
-status                  what is running right now
-users                   every account: made, last seen, its PC, its rooms, its data
-rooms                   every room: owner, members, who is in it now
-traffic                 bytes the relay moved, per player per day
-set admin <name>        let that account open the panel inside the app
-remove admin <name>     take that right back
-set limit <room> <n>    how many players a room may hold (2-64)
-set room <room> <name>  give a room another name
-remove room <room>      delete a room - nobody inherits it
-enter room <room>       step into a room as management
-help                    this list
+python _test/test_hostlan.py
+python _test/test_ui_messages.py
 ```
 
-Typed in the server's own window there is no password: whoever can type there owns the
-machine. Over the network the same commands answer either to a stamp made from
-`vlan42_staff.key` - that file lives on this server alone, and a stamp is worth one minute -
-or to a connection already signed in as an account the team vouched for.
+`test_hostlan.py` runs a real host and clients over UDP on loopback with a fake
+adapter. It checks invite handling, unique virtual IP assignment, unicast
+forwarding, host-to-client forwarding, broadcast and multicast forwarding,
+source-IP spoof rejection, reconnect with the same IP, kick, password change, IP
+release, host shutdown, firewall and adapter setup commands, and automatic
+reconnect after a hard host crash.
 
-The same facts as a table inside the app: **Settings → Open the console**, which appears
-only for an account the team vouched for. *Users / Rooms / Traffic*, a click on a column
-header to sort, a box to search, the rooms each account holds listed in its line,
-`Make team` / `Remove from team` on a user row, and on a room row its **name and ceiling
-typed in the row** with *Save*, plus *Delete* - which asks "Sure?" first and only deletes
-on the second click - and *Enter room*, which puts you inside that room the way
-`enter room` does from the window. `set admin` opens that panel on the
-account's screen the moment you type it - no signing out and back in for them, and
-`remove admin` closes it the same way.
+`test_ui_messages.py` checks the fixed window size, the Room Setup fields
+(room name, optional password, broadcast discovery switch), the 5-letter room
+code, the stable diagnostics panel, UI messages for a wrong code, lost host
+connection, successful reconnect, connection error, host closing the room, and
+tray behaviour.
 
-Entering a room as management is not a promotion the player can hand out. The server
-attaches the connection to the room as an admin carrying one permission no tick in the
-interface can set - `manage` - and that permission is only ever written by `enter room`,
-which answers to the two doors below. Inside, their line reads **Management** in red where
-a player's would read *Owner* or *Admin*, and every room action is theirs: kick, ban,
-unban, limit, approve, invite. Nobody inside a room can grant it to themselves or to
-another, because no room command writes it - only the console does.
+### Build
+
+Run `build_exe.bat` as Administrator on Windows. The result is
+`dist\VLan.exe`. `wintun.dll` is bundled inside the executable.
+
+### TURN relay setup
+
+For CGNAT / symmetric-NAT scenarios (e.g. users on TCI or Irancell in Iran)
+where direct UDP hole punching cannot establish a path, the app can use a
+TURN relay (RFC 8656) as a fallback transport.
+
+1. **Create a `turn.json` file** in one of these locations:
+   - Next to the executable (same directory as `VLan.exe`)
+   - `%APPDATA%/V LAN 42/turn.json` (e.g. `C:\Users\<you>\AppData\Roaming\V LAN 42\turn.json`)
+
+2. **`turn.json` schema** (JSON):
+
+   ```json
+   {
+     "server": "turn.example.com",   // or "host:port" for a specific port
+     "port": 3478,                   // omitted if server already contains port
+     "username": "myuser",
+     "password": "mypassword",
+     "realm": "example.com",         // empty "" = temporary credentials (default)
+     "transport": "udp",             // "udp" or "tcp"
+     "lifetime": 600                 // seconds (default 600)
+   }
+   ```
+
+   - If `"realm"` is omitted or empty, the client uses temporary (short‑term)
+     credentials: the integrity key is `md5("username::password")`.
+   - If `"realm"` is present, long‑term credentials are used: the key is
+     `HMAC-SHA1(username, password)` and the password is rolled per RFC 5389 §4.3.
+
+3. **The app reads the config** on startup via `load_turn_config()`. If the
+   file is absent or incomplete (missing server/username/password), the relay
+   stays disabled and the app works exactly as it did before (pure P2P).
+
+4. **How it works** (high level):
+   - The host creates a `RelaySession` that allocates a TURN channel.
+   - The host's `invite_payload()` adds a `"relay": [ip, port]` field so
+     joining clients know the host's relay address.
+   - The client creates its own `RelaySession` and, when `relay_active()`,
+     routes sealed AES‑GCM packets through the TURN channel instead of direct
+     UDP. The relay transparently carries the app's existing encrypted packets;
+     no changes to the game logic are needed.
+   - Either side can deallocate the channel with the **Stop Hosting / Leave
+     Room** action.
+
+**Important**: Do not hardcode public TURN servers, fake relay addresses, or
+permanent credentials in the code or logs. The relay is opt‑in, off by default,
+and credentials are read from the local `turn.json` only.
 
 ---
 
-## Running the client (the players)
+### Troubleshooting
 
-Double-click `V.Lan.42.exe`. First launch asks for a username and a password; tick
-*remember me* and the next launch goes straight in.
-
-Inside the app:
-
-* **Rooms** - the rooms you host or belong to, with a crown on the one you own. Up to
-  **3 rooms per account**. Create a room by typing its name and pressing the dice for the
-  password; the password is 8 characters from the operating system's entropy pool.
-  Entering another room leaves the one you are in by itself - no *Leave room* first - and
-  the room you already stand in shows **Open** instead of *Enter*, so a click there just
-  takes you to its page.
-* **Friends** - search by username, send a request, accept or ignore, open a private
-  thread. A request or a message updates both sides the moment it lands, and a friend's
-  words are heard as well: the message sound is `text.mp3` next to the app (bundled in the
-  exe), and Settings → *Message sound* turns it off - off really means silence. Until you
-  pick someone, the page is only the list; the chat column - and the drag line beside it -
-  appear when a friend is chosen and go away with *Close chat*.
-* **Room** - appears in the tab bar only while you are inside one. One clean card per
-  player: status dot, name, their ping, and clicking the card copies their virtual IP.
-  The list always reads from the top - owner, then admins, then members, each group in
-  name order - whether the roster just changed, the tab just opened or the language just
-  turned over, and the "waiting for your friends" line stays under it instead of pushing
-  everybody down. The room stays attached to the server even when you are the only one
-  inside, and it stays attached while you visit the other tabs - only *Leave room* or
-  entering a different room lets it go. The buttons are pinned to the bottom of the
-  column, so a short window shrinks the player list instead of swallowing them.
-* **Logs** - everything the app has to say. Nothing is written to a `.log` file.
-* **Settings** - English / فارسی, the message sound, and a card to change your own
-  password. The current one is asked for, so a seat left unlocked is not a way in; the
-  new one has to be at least 6 characters, every other session of the account is dropped,
-  and *remember me* carries on with the new password. For the team, one more card:
-  *Open the console*. The page scrolls, so no card is ever out of reach on a short window.
-
-The name of the app is drawn once, in the top bar; a page header only says where you are -
-at the corner reading starts from - and thanks the people whose support pays for the
-servers, `reymit.ir/42level`, clickable, trailing behind it.
-
-Nothing pops up over the window. A notice - a friend request, a message while you are on
-another page, a guest knocking, an invite waiting on the host - is one thin line directly
-under the tab bar, on the side the language is read from, with its own buttons when there
-is something to answer. The tab it belongs to keeps its red number, so the news is still
-there after the line fades, and a line that was waiting on something goes the moment that
-thing is answered - being let in, or turned away, retires *Waiting for the host*.
-
-Two columns that share a page - the friends list and its chat, the players and the room
-chat - are split by a thin line you can drag, so a long username is read whole instead of
-being cut off; the width is remembered while the app is open. Every box you can type in,
-and every chat log you read, answers `Ctrl+C`, `Ctrl+V`, `Ctrl+X` and `Ctrl+A`, and a
-right-click offers the same four as a menu.
-
-A room does not die with its host. When the owner leaves, ownership moves to the
-longest-serving admin and, if there is none, to any other member - so the room and its
-chat survive however few players are left. Only an empty room is deleted.
-
-### Roles and permissions
-
-`Owner` → `Admin` → `Member`. Permissions are `kick`, `ban`, `unban`, `limit`, `approve`
-and `invite`, and **every one of them belongs to one room only** - nothing is global and
-no room borrows another room's rules.
-
-* The owner sets the room's own **defaults per role** (admin panel → *Role defaults* →
-  tick → *Save*). Out of the box a member may do nothing but play, and an admin may
-  `kick`, `ban`, `unban` and `invite`. Inviting a friend into a room is therefore not
-  something a plain member can do, and the owner can turn it on for members - or off for
-  admins - for this room alone.
-* The owner can also tick permissions **for one person** (admin panel → *Members* → the
-  ticks under each name → *Apply*). A tick on a person outranks that role's default, in
-  both directions: putting it on grants it, taking it off refuses it even when the room
-  default says yes.
-* A person with no ticks of their own always follows the room's current default, so
-  changing the default afterwards still reaches everybody who was never ticked. Promoting
-  somebody writes no ticks at all, for exactly that reason.
-* Kicked players can be let back in; banned players cannot join until unbanned. New
-  members wait for the host (or an admin with `approve`) before they are inside.
-* The **Players** column leads with the ranks - owner at the top, then the admins, then
-  the members, each group in name order. The roster key that decides whether the column
-  is rebuilt carries every member's role, so the moment somebody is promoted or demoted
-  the column reorders itself on the next state the server sends.
-* A fourth rank exists but is never granted from inside a room: **Management**, shown in
-  red on the player line of whoever entered through the console. It carries every
-  permission of that room and nothing can tick it on or off - see the console above.
-
-### Invites
-
-An invite is a **sealed code**, not a link: `xxxx.xxxx.xxxx.xxxx...`
-
-The VPS builds it from the room code and a fingerprint of the room password, encrypts it
-with AES-256-GCM under the `invite_key` in `vlan42_server.json`, and hands out the
-base64url result in dot groups. Nobody - including the player holding the code - can read
-it or guess another one. Only the server opens it. Inside a room, **Copy invite code**
-puts that code on the clipboard and answers with a green `Copied ✓` on the button itself,
-the same way a player line does when it hands over an IP. Re-rolling the room password retires
-every code already in circulation. Six wrong tries in ten minutes cool an account off for
-two minutes, and every rejection says the same thing, so nothing leaks which part was
-wrong.
-
-`vlan42://join/<code>` is accepted too, for when somebody forwards a click - but the code
-inside it is the same sealed token.
-
----
-
-## Languages
-
-The Settings tab switches the whole interface between English and Persian: the words are
-translated, the layout mirrors (left becomes right), the notice line reads from the other
-side, and Persian text is drawn in **Vazir** (falling back through `Vazirmatn`, `Vazir FD`,
-`Noto Sans Arabic`, `Tahoma` - whatever is installed). The choice is remembered.
-
-What the mirror covers, because a word that is not moved is a word that disappears:
-
-* every page (including the Settings password card), every floating panel (admin, invite,
-  the management console) and the notice line under the tabs;
-* rows built *after* the switch - room rows, player cards, friend rows, a console table
-  redrawn while it is open - caught by the slow pass in `tick()`;
-* the inside of scroll lists (Rooms, Players, Friends, Admin panel, the console's tables):
-  customtkinter builds them as a canvas holding a frame, and the frame's rows are mirrored
-  while the canvas, the scrollbar and the caption are left exactly where customtkinter put
-  them;
-* grid columns *and* the column that stretches, so a mirrored row keeps its shape instead
-  of opening a gap in the middle;
-* the **order** inside a packed column: `pack` puts anything it re-packs at the end of its
-  stack, so the mirror re-packs the whole group in the order the packer reports (`after=`
-  chaining) instead of moving one widget at a time. The packer's order, not the order the
-  widgets were born in - a caption built before any player would otherwise land above them;
-* the words themselves: Tk has **no bidirectional reordering**. It lays a line's pieces
-  down left to right in the order they are written and only turns the letters inside each
-  piece. So `bidi()` hands a mixed Persian line over back to front - the piece a reader
-  meets first is the one written last - which is why "sara · 10.77.0.7 · نقش: عضو" ends up
-  with the name on the right, where Persian reading starts. A line that is all Persian is
-  one piece and is left exactly as it is; a RIGHT-TO-LEFT MARK changes nothing in Tk and is
-  only kept as a stamp that says "this line has already been written";
-* log lines and system chat lines, which are plain text. A line said from a template is
-  kept as *shape plus pieces*, so the whole log is told again in the language just picked
-  instead of freezing in the words it happened to be written in - and copying it out gives
-  the same sentences the screen shows. A player's own message is never rewritten.
-
-The Persian is written the way people speak it, not the way a formal letter reads:
-"از دوستت بخواه دوباره برات بفرسته", "رمز جدید باید حداقل ۶ کاراکتر باشه" - and the
-spelling and half-spaces (‌) are the ones a Persian reader expects.
-
-A language switch rebuilds the lists it can (rooms, players, friends, the log) *before*
-mirroring, never after: mirroring a widget that is about to be destroyed leaves
-customtkinter redrawing a canvas that is gone. Turning the language over moves about every
-widget the app has, and over half a second of that is a scramble to watch, so the window
-and its floating cards are faded out for the swap and come back once - the two languages
-trade places instead of shuffling.
-
-Only the geometry managers this app uses itself are touched (`_box`/`_glass` in
-`vplan42.py`): a button's own label, an entry's own box, a segmented switch's own buttons
-and a scroll list's own canvas and scrollbar belong to customtkinter and are never moved.
-
----
-
-## Building the exe
-
-```
-build_exe.bat
-```
-
-Installs `pyinstaller customtkinter cryptography pillow`, bundles `V.Lan.42.ico`,
-`text.mp3` and `wintun.dll` (each one only if it is next to the script) and produces a
-single **`dist\V.Lan.42.exe`**. Ship that
-file next to your `vlan42_servers.txt` if you change the addresses.
-
-## Before you push
-
-`.gitignore` keeps the live state out of the repository: the database, the configs
-(`vlan42_server.json` holds the invite key, `vlan42_staff.key` the management door) and
-anything ending in `.log`. Look at
-`vlan42_servers.txt` before you commit it - it lists your real VPS addresses, and a public
-repository publishes them to the world. `v42.ir` alone is usually enough.
-
-## Tests
-
-Everything runs headless against the real server or the real window - no mocks for the
-protocol:
-
-```
-python _test/test_rolling.py      # invite sealing, dice, join cooloff
-python _test/test_client.py       # protocol, throw-away server on 45242: rooms, invites, the
-                                  # machine cap, changing a password, the management console
-python _test/test_enter_room.py   # joining, approval, roster
-python _test/test_timeouts.py     # UDP silence and the reason a peer dropped
-python _test/test_rooms_ui.py     # the landing room list
-python _test/test_friends_pm.py   # requests, private messages, instant updates
-python _test/test_ui_tabs.py      # the real window: tabs, cards, invites, panels, the tables
-python _test/test_lang_ui.py      # English <-> Persian: words, geometry, font, mirrored tables
-```
-
-Run them one at a time - they share the config file and the test ports.
-
-## Requirements
-
-* Windows 10/11 (the virtual adapter uses WinTUN)
-* Python 3.10+ with `cryptography`, `customtkinter`, `pillow`
-* Server: nothing else - it is one file and one SQLite database
-
-## Security notes
-
-* The control channel is X25519 → HKDF-SHA256 → AES-256-GCM. There is no TLS anywhere.
-* Room passwords and account passwords are never stored in the clear.
-* `vlan42_server.json` holds the invite key - treat it like a secret.
-* **The VPS address never reaches a player.** `mask_net()` scrubs every host, IP and port
-  the client knows (`learn_net()` collects them from `vlan42_servers.txt` and the built-in
-  list) out of every log line, error card and diagnostics report, replacing it with
-  "the network". Virtual room IPs (`10.77.0/16`) are left alone - those are the numbers
-  players put into their game, and a click on a player line copies one to the clipboard
-  and marks the line `Copied ✓`.
-* **The management door has two keys, and a player holds neither.** A connection that is
-  signed in as an account the team vouched for is let in - which is how the panel inside the
-  app works, with no key file on that PC. Any other connection needs a stamp made by a
-  process able to read `vlan42_staff.key` (AES-256-GCM over the minute it was minted, AAD
-  `vlan42-staff`), and that file lives on the VPS alone; typing into the server's own window
-  needs nothing at all, because whoever is at that keyboard owns the machine. So a player
-  with the whole source code still cannot make themselves management: the `staff` list lives
-  in the server's *own* `vlan42_server.json`, which no client writes, `set admin` only runs
-  behind those two doors, a stamp copied off the wire is worthless a minute later, and every
-  refusal says the same flat "this is not the management console". Vouching or un-vouching
-  reaches the account on their screen the moment it is typed - no signing out and in.
-* **Three accounts to a PC, no more.** The app hashes what Windows and the BIOS say about
-  the box (`machine_id()`: install GUID, board maker/product/serial, and WMI's UUID and CPU
-  signature only if the registry had nothing) and sends only that hash. The server keeps it
-  per account and refuses a fourth registration from the same machine; an account made
-  before the rule is adopted by the first PC it signs in from, so it cannot dodge the count.
-  A box that gives no hash at all is not punished - it registers uncounted and the server
-  log says so.
+* **Connection problems** - open the **Activity Log** page from the left sidebar
+  and click **Copy Log**. The log shows which lookup server answered, which one
+  rejected the publish, and which host address the client tried.
+* **"Could not reach the room lookup service"** - the PC cannot reach any of the
+  public code-lookup servers. Check the internet connection (and any VPN/filter)
+  and try again.
+* **"Room with code ... was not found"** - the host must keep the room open and
+  running. Each new room gets a new 5-letter code; use the current code shown in
+  the host's app.
+* **"Could not reach the host"** - the room was found on the internet, but the
+  host's router blocked the direct UDP connection. The host sends a UDP packet to
+  each waiting client to open its NAT (hole punching); keep both apps open for a
+  few seconds. If the host's network uses a strict (symmetric) NAT, forward UDP
+  port `42420` on the host's router to the host PC, or use the same Wi-Fi.
+* **Direct connection with port forwarding** - on the host PC: open the router
+  page (usually http://192.168.1.1), add a port forward rule for UDP port `42420`
+  to the host PC's local IP (for example `192.168.1.100`). Then, in the host's
+  room page, click **Set public address** in the **Direct connection** card and
+  enter the public IP shown in the host Activity Log (for example
+  `2.145.149.155`, or `2.145.149.155:50000` if the router uses a different
+  external port). The host then publishes this address, and friends join with the
+  same 5-letter code. If the router's WAN IP is not the same as the public IP in
+  the log (for example it starts with `100.64.`), the ISP uses CGNAT and port
+  forwarding cannot work.
+* **"Cannot create Wintun adapter"** - start the app as Administrator.
+* **Ping fails between two clients** - check that both players show **Connected**
+  and have different virtual IPs. The built-in Network Diagnostics panel shows
+  adapter, UDP, endpoint and forwarding status.
